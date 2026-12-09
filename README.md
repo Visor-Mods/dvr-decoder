@@ -44,6 +44,8 @@ When a max file size is set, x264 runs two passes: Pass 1 measures the natural s
 
 `VISR_0001_UNPROCESSED.mp4` saves as `VISR_0001.mp4`; any other filename gets `_PROCESSED` appended before `.mp4`.
 
+The converted video keeps the recording's date: the creation time from the recording's MP4 header is written into the output's header (shown as "Media created" in Windows Explorer and used by photo libraries and video editors). When the header holds no date, because the goggles' clock was not set or the recording predates dated headers, the date of the dropped file is used instead. The date the saved file shows in a file manager is still the moment it was saved; a web page cannot set that.
+
 ### Hosting
 
 `dist/` is a self-contained static site bundling both `@ffmpeg/core` (single-threaded) and `@ffmpeg/core-mt` (multi-threaded) — about 10 MB over the wire for whichever build the browser loads. Nothing is fetched from external hosts.
@@ -74,6 +76,8 @@ python3 python/dvr_deinterlace.py IN.MP4 OUT.mp4 [--mode deint|mcdeint|interlace
 python3 python/dvr_deinterlace.py IN.MP4 --marks      # print field-mark stats without converting
 python3 python/dvr_deinterlace.py --selftest
 ```
+
+The output gets the recording's date both in its MP4 header and as its file modification time.
 
 Only needs `ffmpeg` and `ffprobe` on your `PATH` (standard library only, no pip packages). It serves as the reference implementation for field-mark parsing and weaving, and also supports `--mode interlaced`, `--mode weave`, `--mode mcdeint`, `--codec hevc`, and lossless `--crf 0`.
 

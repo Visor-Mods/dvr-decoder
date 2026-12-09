@@ -6,6 +6,7 @@ import { Fields } from '../src/core/fields.ts';
 import { containerBytes, fitBitrate, lowerBitrate } from '../src/core/fit.ts';
 import { FrameSource } from '../src/core/frames.ts';
 import { annexB, parseHvcC } from '../src/core/hevc.ts';
+import { headerDate, knownDate } from '../src/core/mp4.ts';
 import { BLACK, FIELD, type Kind, type Lines, LOWER, type Mark, MarkReader, NOLINES, NOTICE, parseMark, REPEAT, UPPER } from '../src/core/marks.ts';
 import { describe, type Plan, planSlots, type Slot, spansOf } from '../src/core/plan.ts';
 import type { Recording } from '../src/core/recording.ts';
@@ -226,7 +227,7 @@ test('the bitrate that fills a size limit', () => {
 
 test('the encoder is told a quality, a bitrate, or one of the two runs for a size limit', () => {
   const recording = {
-    width: 640, height: 240, track: { timescale: 60000 }, tick: 1001, sar: [1, 2],
+    width: 640, height: 240, track: { timescale: 60000 }, tick: 1001, sar: [1, 2], created: null,
     colour: { matrix: 6, primaries: null, transfer: null, range: 1 },
   } as unknown as Recording;
   const plan = { order: UPPER, slots: [] } as unknown as Plan;
@@ -259,4 +260,23 @@ test('the encoder is told a quality, a bitrate, or one of the two runs for a siz
       .slice(0, -3);
   assert.deepEqual(common(first), common(quality));
   assert.deepEqual(common(second), common(quality));
+
+  // A dated recording dates the MP4 (not the bare stream of the measuring run); an undated one says nothing.
+  assert.ok(!quality.includes('-metadata') && !second.includes('-metadata'));
+  const dated = { ...recording, created: Date.UTC(2026, 11, 9, 14, 9, 55) } as Recording;
+  const withDate = encodeArgs(dated, plan, DEFAULT_SETTINGS, '/in', '/out.mp4');
+  assert.equal(after(withDate, '-metadata'), 'creation_time=2026-12-09T14:09:55.000Z');
+  assert.deepEqual(withDate.slice(-3), ['-movflags', '+faststart', '/out.mp4']);
+  assert.equal(after(encodeArgs(dated, plan, DEFAULT_SETTINGS, '/in', '/out.mp4', { run: 2, log: '/pass', bitrate: 410 }), '-metadata'), after(withDate, '-metadata'));
+  assert.ok(!encodeArgs(dated, plan, DEFAULT_SETTINGS, '/in', '/size', { run: 1, log: '/pass' }).includes('-metadata'));
+});
+
+test("a recording's date: the header's seconds since 1904, none from a clock that was never set", () => {
+  assert.equal(headerDate(3879670195), Date.UTC(2026, 11, 9, 14, 9, 55));   // as the recorder wrote it
+  assert.equal(headerDate(0), null);                                         // the recorder's "clock not set"
+  assert.equal(headerDate(2082844800 + 946684800), null);                    // 2000-01-01
+  assert.equal(headerDate(2 ** 63), null);                                   // nothing a date could be
+  assert.equal(knownDate(Date.UTC(2026, 11, 9)), Date.UTC(2026, 11, 9));
+  assert.equal(knownDate(0), null);
+  assert.equal(knownDate(Date.UTC(1980, 0, 1)), null);                       // where FAT starts counting
 });

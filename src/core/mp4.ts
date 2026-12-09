@@ -8,6 +8,8 @@ export interface VideoTrack {
   height: number;
   /** Units per second of `deltas`. */
   timescale: number;
+  /** When the track was made, in milliseconds since 1970, or null when its header holds no date. */
+  created: number | null;
   sampleCount: number;
   offsets: Float64Array;
   sizes: Uint32Array;
@@ -32,6 +34,19 @@ const MAX_MOOV = 512 << 20;            // 512 MiB cap on moov index size
 const VISUAL_ENTRY_FIXED_BYTES = 78;   // ISO/IEC 14496-12 VisualSampleEntry fixed fields before child boxes
 const VISUAL_WIDTH_OFFSET = 24;
 const VISUAL_HEIGHT_OFFSET = 26;
+const SECONDS_1904_TO_1970 = 2082844800; // MP4 dates count seconds from the start of 1904 (UTC)
+const CLOCK_SET_AFTER = Date.UTC(2020, 0, 1); // the recorder's own test: a clock reading earlier was never set
+const LAST_DATE = Date.UTC(9999, 11, 31);
+
+/** `ms` since 1970 when it can be a real date, null when it comes from a clock that was never set (or is no date at all). */
+export function knownDate(ms: number): number | null {
+  return ms > CLOCK_SET_AFTER && ms < LAST_DATE ? ms : null;
+}
+
+/** A date of an MP4 header (seconds since 1904) in milliseconds since 1970, null when the header holds none. */
+export function headerDate(seconds: number): number | null {
+  return knownDate((seconds - SECONDS_1904_TO_1970) * 1000);
+}
 
 function fourcc(b: Uint8Array, at: number): string {
   return String.fromCharCode(b[at]!, b[at + 1]!, b[at + 2]!, b[at + 3]!);
@@ -116,6 +131,8 @@ function readTrack(b: Uint8Array, mdhd: Box, stbl: Box, fileSize: number): Video
   const damaged = () => new RecordingError('This MP4 file looks corrupted.');
   const timescale = b[mdhd.start] === 1 ? u32(b, mdhd.start + 20) : u32(b, mdhd.start + 12);
   if (!timescale) throw damaged();
+  // The recorder writes 0 while the goggles' clock has not been set.
+  const created = headerDate(b[mdhd.start] === 1 ? u64(b, mdhd.start + 4) : u32(b, mdhd.start + 4));
 
   const table = new Map<string, Box>();
   for (const x of boxes(b, stbl.start, stbl.end)) if (!table.has(x.type)) table.set(x.type, x);
@@ -214,5 +231,5 @@ function readTrack(b: Uint8Array, mdhd: Box, stbl: Box, fileSize: number): Video
     for (let i = 0; i < count && !reordered; i++) reordered = u32(b, ctts.start + 12 + 8 * i) !== 0;
   }
 
-  return { codec, width, height, timescale, sampleCount, offsets, sizes, deltas, sync, reordered, hvcC, pasp };
+  return { codec, width, height, timescale, created, sampleCount, offsets, sizes, deltas, sync, reordered, hvcC, pasp };
 }

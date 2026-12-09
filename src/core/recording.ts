@@ -36,6 +36,9 @@ export interface Recording {
   width: number;
   height: number;
   pictures: number;
+  /** When it was made, in milliseconds since 1970: the date in the file's header. Where that holds none (null), the
+   *  caller may put in the file's own date. The output is dated with it. */
+  created: number | null;
   /** Per picture its mark, or null. */
   marks: (Mark | null)[];
   /** Field periods each picture lasts. */
@@ -97,7 +100,7 @@ export function openRecording(src: ByteSource, progress?: (done: number, total: 
   const declared = track.pasp ?? vui?.sar ?? null;
   const sar: [number, number] = declared && declared[0] > 0 && declared[1] > 0 ? declared : [1, 2];
 
-  return { track, config, width, height, pictures: track.sampleCount, marks: reader.marks, spans, tick, sar, colour, batches: batchesOf(track) };
+  return { track, config, width, height, pictures: track.sampleCount, created: track.created, marks: reader.marks, spans, tick, sar, colour, batches: batchesOf(track) };
 }
 
 function batchesOf(track: VideoTrack): Batch[] {

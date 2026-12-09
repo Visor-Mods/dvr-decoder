@@ -27,12 +27,18 @@ output begins with the first field.
 A recording without marks (made before the recorder wrote them) is converted by finding, from the pictures,
 which way round its fields alternate. That is right only while nothing was repeated or cut out.
 
+The output is dated like the recording: the date in the recording's header (else the date of the file) goes
+into the output's header, and the output file gets it as its date of modification.
+
 Needs ffmpeg and ffprobe on the PATH. Standard library only.
 """
 import argparse
 import json
+import os
 import subprocess
 import sys
+import time
+from datetime import datetime
 
 UUID = bytes.fromhex("a896e984e1f1d6e59b9c78c1a76d69af")
 UPPER, LOWER, NOLINES = 0, 1, 2
@@ -60,6 +66,9 @@ NEUTRAL_CHROMA = 128
 
 NTSC_FIELD_HEIGHT = 240
 PAL_FIELD_HEIGHT = 288
+
+# The recorder's own test: a clock reading earlier than the start of 2020 was never set, and is no date.
+CLOCK_SET_AFTER = 1577836800
 
 # Subsampling window for unmarked field-order estimation (skip noisy analog overscan borders).
 DEFAULT_PARITY_PAIRS = 160
@@ -263,7 +272,7 @@ def run_json(cmd):
 def probe(path):
     entries = (
         "stream=codec_name,width,height,time_base,sample_aspect_ratio,"
-        "color_range,color_space,color_primaries,color_transfer"
+        "color_range,color_space,color_primaries,color_transfer:stream_tags=creation_time"
     )
     info = run_json(
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", entries, "-of", "json", path]
@@ -276,6 +285,23 @@ def probe(path):
     ).stdout.split()
     pts = [int(x.strip(",")) for x in rows if x.strip(",").lstrip("-").isdigit()]
     return info, pts
+
+
+def recorded_at(info, path):
+    """When the recording was made, in seconds since 1970: the date in its header, else the date of the file.
+    None when neither holds one (the goggles' clock was not set)."""
+    tag = info.get("tags", {}).get("creation_time")
+    stamps = []
+    if tag:
+        try:
+            stamps.append(datetime.fromisoformat(tag.replace("Z", "+00:00")).timestamp())
+        except ValueError:
+            pass
+    try:
+        stamps.append(os.path.getmtime(path))
+    except OSError:
+        pass
+    return next((s for s in stamps if s > CLOCK_SET_AFTER), None)
 
 
 def spans_of(pts):
@@ -441,6 +467,8 @@ def convert(args):
     colour = colour_flags(info)
     size = f"{w}x{2 * h}"
     crf = str(args.crf)
+    made = recorded_at(info, args.input)
+    date = ["-metadata", "creation_time=" + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(made))] if made else []
 
     if args.codec == "hevc":
         codec = ["-c:v", "libx265", "-preset", "medium", "-crf", crf, "-tag:v", "hvc1", "-x265-params", "log-level=error"]
@@ -474,6 +502,7 @@ def convert(args):
         + extra
         + ["-pix_fmt", "yuv420p"]
         + colour
+        + date
         + ["-movflags", "+faststart", args.output]
     )
     dec_cmd = [
@@ -533,6 +562,11 @@ def convert(args):
     dec.wait()
     if rc:
         sys.exit(f"ffmpeg failed writing {args.output} (exit {rc})")
+    if made:
+        try:
+            os.utime(args.output, (made, made))
+        except OSError:
+            pass  # not a file that can be dated (a pipe, a device): its header still holds the date
     print(f"wrote {args.output}: {written} frames into ffmpeg at {rate} per second, mode {args.mode}", file=sys.stderr)
     return 0
 
@@ -665,6 +699,12 @@ def selftest():
     check(bytes(frame[:32]) == expected_frame_y)
     check(bytes(frame[32:]) == bytes([100] * 4 + [110] * 4 + [120] * 4 + [120] * 4))
     check(spans_of([0, 1001, 2002, 5005, 6006]) == ([1, 1, 3, 1, 1], 1001))
+
+    # The date of a recording: its header's, else the file's; a clock that was never set gives none.
+    check(recorded_at({"tags": {"creation_time": "2026-12-09T14:09:55.000000Z"}}, __file__) == 1796825395)
+    check(recorded_at({"tags": {"creation_time": "1970-01-01T00:00:00.000000Z"}}, __file__) == os.path.getmtime(__file__))
+    check(recorded_at({}, __file__) == os.path.getmtime(__file__))
+    check(recorded_at({}, os.path.join(os.path.dirname(__file__), "no such file")) is None)
 
     print(f"selftest: {checks} checks passed")
     return 0
