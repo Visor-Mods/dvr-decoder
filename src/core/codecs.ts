@@ -9,7 +9,10 @@ export interface SupportedCodec {
   id: Codec;
   label: string;
   codecString: string;
+  /** Default rate-control mode for uncapped encodes (prefers variable). */
   bitrateMode: VideoEncoderBitrateMode;
+  /** Rate-control mode for size-capped encodes (prefers constant for tighter size targeting). */
+  fitBitrateMode: VideoEncoderBitrateMode;
   latencyMode: LatencyMode | undefined;
 }
 
@@ -39,7 +42,8 @@ const CODEC_SPECS: readonly CodecSpec[] = [
     id: 'av1',
     label: 'AV1',
     candidates: ['av01.0.04M.08', 'av01.0.05M.08'],
-    bitrates: { high: 5000, balanced: 3000, small: 1500 },
+    // Slightly lower targets because WebCodecs AV1 VBR runs ~10–25% hot on noisy analog footage.
+    bitrates: { high: 4500, balanced: 2500, small: 1200 },
   },
 ];
 
@@ -106,28 +110,41 @@ export function encoderConfig(options: {
   return config;
 }
 
+async function supportsMode(
+  spec: CodecSpec,
+  codecString: string,
+  bitrateMode: VideoEncoderBitrateMode,
+  latencyMode: LatencyMode | undefined,
+): Promise<boolean> {
+  const cfg = encoderConfig({
+    codec: spec.id,
+    codecString,
+    width: PROBE_WIDTH,
+    height: PROBE_HEIGHT,
+    bitrateKbps: spec.bitrates.balanced,
+    framerate: PROBE_FPS,
+    bitrateMode,
+    latencyMode,
+  });
+  try {
+    const result = await VideoEncoder.isConfigSupported(cfg);
+    return result.supported === true;
+  } catch {
+    return false;
+  }
+}
+
 async function probeCodec(spec: CodecSpec): Promise<SupportedCodec | null> {
   for (const codecString of spec.candidates) {
     for (const bitrateMode of BITRATE_MODES) {
       for (const latencyMode of LATENCY_MODES) {
-        const cfg = encoderConfig({
-          codec: spec.id,
-          codecString,
-          width: PROBE_WIDTH,
-          height: PROBE_HEIGHT,
-          bitrateKbps: spec.bitrates.balanced,
-          framerate: PROBE_FPS,
-          bitrateMode,
-          latencyMode,
-        });
-        try {
-          const result = await VideoEncoder.isConfigSupported(cfg);
-          if (result.supported) {
-            return { id: spec.id, label: spec.label, codecString, bitrateMode, latencyMode };
-          }
-        } catch {
-          // Try the next candidate or option combination.
+        if (!(await supportsMode(spec, codecString, bitrateMode, latencyMode))) continue;
+        // Prefer CBR for size-capped encodes if supported (cuts AV1 overshoot dramatically).
+        let fitBitrateMode = bitrateMode;
+        if (bitrateMode !== 'constant' && (await supportsMode(spec, codecString, 'constant', latencyMode))) {
+          fitBitrateMode = 'constant';
         }
+        return { id: spec.id, label: spec.label, codecString, bitrateMode, fitBitrateMode, latencyMode };
       }
     }
   }

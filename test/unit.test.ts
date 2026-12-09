@@ -193,15 +193,16 @@ test('output names', () => {
 });
 
 test('the bitrate that fills a size limit', () => {
-  // 10 MB for three minutes of 60 pictures a second: 444 kbit/s would fill it to the byte if an MP4 were only pictures.
+  // 10 MB for three minutes of 60 fps: 444 kbit/s would fill it to the byte with zero container overhead.
+  // With 15% single-pass headroom we intentionally undershoot so pass 1 rarely needs a retry.
   const kbps = fitBitrate(10e6, 10800, 180)!;
-  assert.ok(kbps > 400 && kbps < 444, String(kbps));
+  assert.ok(kbps > 350 && kbps < 400, String(kbps));
   assert.ok(((kbps * 1000) / 8) * 180 + containerBytes(10800) < 10e6);
   assert.equal(fitBitrate(10e3, 548, 9), null);
   assert.equal(fitBitrate(10e6, 0, 0), null);
-  // After a file that came out over its limit, the next try is lower by more than it was over.
+  // After an overshoot, the retry cuts proportionally plus an extra 12% safety margin.
   assert.ok(lowerBitrate(1000, 10.5e6, 10e6) < (1000 * 10) / 10.5);
-  assert.equal(lowerBitrate(1000, 10_000_001, 10e6), 979);
+  assert.equal(lowerBitrate(1000, 10_000_001, 10e6), 879);
   assert.equal(lowerBitrate(2, 10.01e6, 10e6), 1);
 });
 

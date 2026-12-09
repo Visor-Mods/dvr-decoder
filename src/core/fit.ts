@@ -7,10 +7,11 @@ export const LOWEST_BITRATE = 20;
 const MP4_HEADER_OVERHEAD_BYTES = 4096;
 const MP4_BYTES_PER_FRAME = 16;
 
-// Margin under the cap because VBR encoders only approximate a requested average bitrate.
-const TARGET_HEADROOM = 0.97;
-// Extra 2% reduction beyond the measured overshoot ratio so a retry lands cleanly under the limit.
-const RETRY_MARGIN = 0.98;
+// Margin under the cap because single-pass WebCodecs encoders overshoot by ~4–16% on noisy analog DVR;
+// 15% headroom prefers a slight undershoot on pass 1 over having to re-encode.
+const TARGET_HEADROOM = 0.85;
+// Extra 12% cut beyond the proportional overshoot on retries so a second pass lands cleanly under the cap.
+const RETRY_MARGIN = 0.88;
 
 const BITS_PER_BYTE = 8;
 const BITS_PER_KILOBIT = 1000;

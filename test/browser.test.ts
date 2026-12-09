@@ -153,23 +153,25 @@ if (samples.length) {
     console.log(`    two files: ${seconds.toFixed(2)} s; ${status.join(' | ')}`);
   });
 
-  test('a size limit caps the output size and leaves recordings alone when they already fit', async () => {
-    const free = await convert([file], { quality: 'high' });
+  test('a size limit caps the output size cleanly across H.264 and AV1, and leaves loose limits alone', async () => {
+    const free = await convert([file], { codec: 'h264', quality: 'high' });
     await free.page.close();
     const size = fs.statSync(free.saved[0]!).size;
 
     const megabytes = Number((size / 2e6).toFixed(2));
-    const tight = await convert([file], { quality: 'high', limit: megabytes });
-    await tight.page.close();
-    const fitted = fs.statSync(tight.saved[0]!).size;
-    assert.ok(fitted <= megabytes * 1e6, `${fitted} bytes with a limit of ${megabytes} MB`);
-    assert.match(tight.status[0]!, /Mbps to fit/);
-    verifyDecodable(tight.saved[0]!);
+    for (const codec of ['h264', 'av1']) {
+      const tight = await convert([file], { codec, quality: 'high', limit: megabytes });
+      await tight.page.close();
+      const fitted = fs.statSync(tight.saved[0]!).size;
+      assert.ok(fitted <= megabytes * 1e6, `${codec}: ${fitted} bytes with a limit of ${megabytes} MB`);
+      assert.match(tight.status[0]!, /Mbps to fit/);
+      verifyDecodable(tight.saved[0]!);
+      console.log(`    ${codec} capped: ${fitted} bytes under ${megabytes} MB (${tight.seconds.toFixed(2)} s)`);
+    }
 
     const loose = await convert([file], { quality: 'balanced', limit: 500 });
     await loose.page.close();
     assert.doesNotMatch(loose.status[0]!, /to fit/);
-    console.log(`    ${size} bytes uncapped; ${fitted} under ${megabytes} MB (${tight.seconds.toFixed(2)} s)`);
   });
 
   test('a custom bitrate disables the quality selector', async () => {

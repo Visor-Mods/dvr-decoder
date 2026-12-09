@@ -9,7 +9,7 @@
 import { DEFAULT_SETTINGS, outputName, rates } from '../core/args.ts';
 import { encoderConfig, type SupportedCodec, videoColorSpace } from '../core/codecs.ts';
 import { prepare } from '../core/convert.ts';
-import { fitBitrate, lowerBitrate, LOWEST_BITRATE } from '../core/fit.ts';
+import { containerBytes, fitBitrate, lowerBitrate, LOWEST_BITRATE } from '../core/fit.ts';
 import { formatClock, formatLimitMegabytes } from '../core/format.ts';
 import type { FrameSource } from '../core/frames.ts';
 import { UPPER } from '../core/marks.ts';
@@ -36,6 +36,7 @@ const MAX_LOG_LINES = 60;          // tail length of FFmpeg stderr kept for erro
 const PROGRESS_INTERVAL_MS = 100;  // minimum gap between progress postMessages
 const KEYFRAME_INTERVAL_SECONDS = 2;
 const MAX_FIT_ATTEMPTS = 4;        // max size-cap encoding attempts before giving up
+const MAX_ABORT_PROJECTION = 4;    // cap early-abort overshoot projection so a spike doesn't collapse bitrate
 const US_PER_SECOND = 1_000_000;   // WebCodecs timestamps use microseconds
 
 const log: string[] = [];
@@ -219,23 +220,35 @@ interface EncodePassContext {
   onProgress: (frames: number) => void;
 }
 
+type EncodePassResult = { ok: true; video: Blob } | { ok: false; projectedBytes: number };
+
 /** Runs one full chunked-bwdif + WebCodecs VideoEncoder + MP4 mux pass at `bitrateKbps`. */
-async function encodePass(ctx: EncodePassContext, run: Run, bitrateKbps: number): Promise<Blob> {
+async function encodePass(
+  ctx: EncodePassContext,
+  run: Run,
+  bitrateKbps: number,
+  bitrateMode: VideoEncoderBitrateMode,
+  maxBytes: number | null,
+): Promise<EncodePassResult> {
   scope.postMessage({ type: 'run', run });
 
   const { timescale } = ctx.recording.track;
   const { tick } = ctx.recording;
   const keyInterval = Math.max(1, Math.round(ctx.fieldRate * KEYFRAME_INTERVAL_SECONDS));
   const frameDurationUs = Math.round((tick * US_PER_SECOND) / timescale);
+  const overheadBytes = containerBytes(ctx.totalOutputFrames);
 
   const samples: MuxSample[] = [];
   const indexByTimestamp = new Map<number, number>();
   let description: Uint8Array | null = null;
   let encodeError: Error | null = null;
+  let encodedBytes = 0;
+  let abortedOverLimit = false;
   let wakeDequeue: (() => void) | null = null;
 
   const encoder = new VideoEncoder({
     output(chunk, metadata) {
+      if (abortedOverLimit) return;
       if (!description && metadata?.decoderConfig?.description) {
         description = copyBytes(metadata.decoderConfig.description);
       }
@@ -244,6 +257,11 @@ async function encodePass(ctx: EncodePassContext, run: Run, bitrateKbps: number)
       const fallbackIndex = Math.round((chunk.timestamp * timescale) / (tick * US_PER_SECOND));
       const frameIndex = indexByTimestamp.get(chunk.timestamp) ?? fallbackIndex;
       samples.push({ data, key: chunk.type === 'key', pts: frameIndex * tick, duration: tick });
+      encodedBytes += data.length;
+      if (maxBytes !== null && encodedBytes + overheadBytes > maxBytes) {
+        abortedOverLimit = true;
+        wakeDequeue?.();
+      }
     },
     error(err) {
       encodeError = err instanceof Error ? err : new Error(String(err));
@@ -265,7 +283,7 @@ async function encodePass(ctx: EncodePassContext, run: Run, bitrateKbps: number)
         height: ctx.height,
         bitrateKbps,
         framerate: ctx.fieldRate,
-        bitrateMode: ctx.codec.bitrateMode,
+        bitrateMode,
         latencyMode: ctx.codec.latencyMode,
       }),
     );
@@ -280,7 +298,7 @@ async function encodePass(ctx: EncodePassContext, run: Run, bitrateKbps: number)
     let hasNext = frameSource.next(nextBuf);
     let outputIndex = 0;
 
-    while (hasNext) {
+    while (hasNext && !abortedOverLimit) {
       if (encodeError) throw encodeError;
 
       let count = 0;
@@ -305,13 +323,14 @@ async function encodePass(ctx: EncodePassContext, run: Run, bitrateKbps: number)
       prevBuf.set(corePool[count - 1]!);
       hasPrev = true;
 
-      for (let f = 0; f < keep; f++) {
-        while (encoder.encodeQueueSize >= MAX_ENCODE_QUEUE && !encodeError) {
+      for (let f = 0; f < keep && !abortedOverLimit; f++) {
+        while (encoder.encodeQueueSize >= MAX_ENCODE_QUEUE && !encodeError && !abortedOverLimit) {
           await new Promise<void>((resolve) => {
             wakeDequeue = resolve;
           });
         }
         if (encodeError) throw encodeError;
+        if (abortedOverLimit) break;
 
         const timestamp = Math.round((outputIndex * tick * US_PER_SECOND) / timescale);
         indexByTimestamp.set(timestamp, outputIndex);
@@ -332,10 +351,19 @@ async function encodePass(ctx: EncodePassContext, run: Run, bitrateKbps: number)
     }
 
     if (encodeError) throw encodeError;
-    await encoder.flush();
-    if (encodeError) throw encodeError;
+    if (!abortedOverLimit) {
+      await encoder.flush();
+      if (encodeError) throw encodeError;
+    }
   } finally {
     if (encoder.state !== 'closed') encoder.close();
+  }
+
+  if (abortedOverLimit && maxBytes !== null) {
+    const doneShare = Math.max(samples.length, 1) / ctx.totalOutputFrames;
+    const rawProjected = Math.round(encodedBytes / doneShare) + overheadBytes;
+    const projectedBytes = Math.min(rawProjected, maxBytes * MAX_ABORT_PROJECTION);
+    return { ok: false, projectedBytes };
   }
 
   if (samples.length !== ctx.totalOutputFrames) {
@@ -356,7 +384,7 @@ async function encodePass(ctx: EncodePassContext, run: Run, bitrateKbps: number)
     samples,
   );
   if (!video.size) throw new Error('Encoder produced an empty file.');
-  return video;
+  return { ok: true, video };
 }
 
 async function convert(job: JobRequest): Promise<void> {
@@ -420,8 +448,9 @@ async function convert(job: JobRequest): Promise<void> {
   const limit = job.maxBytes;
 
   if (limit === null) {
-    const video = await encodePass(passCtx, { kind: 'encode' }, job.bitrate);
-    scope.postMessage({ type: 'done', video, name: outName, bitrate: null });
+    const result = await encodePass(passCtx, { kind: 'encode' }, job.bitrate, job.codec.bitrateMode, null);
+    if (!result.ok) throw new Error('Uncapped encode pass aborted unexpectedly.');
+    scope.postMessage({ type: 'done', video: result.video, name: outName, bitrate: null });
     return;
   }
 
@@ -434,14 +463,18 @@ async function convert(job: JobRequest): Promise<void> {
   let bitrate = Math.min(job.bitrate, room);
 
   for (let attempt = 1; attempt <= MAX_FIT_ATTEMPTS; attempt++) {
-    const run: Run = attempt === 1 && !capped ? { kind: 'encode' } : { kind: 'fit', bitrate, attempt };
-    const candidate = await encodePass(passCtx, run, bitrate);
-    if (candidate.size <= limit) {
-      const fitted = capped || attempt > 1 ? bitrate : null;
-      scope.postMessage({ type: 'done', video: candidate, name: outName, bitrate: fitted });
+    const fitting = capped || attempt > 1;
+    const run: Run = fitting ? { kind: 'fit', bitrate, attempt } : { kind: 'encode' };
+    // Use CBR whenever the limit is actively constraining bitrate so single-pass output stays under the cap.
+    const mode = fitting ? job.codec.fitBitrateMode : job.codec.bitrateMode;
+    const result = await encodePass(passCtx, run, bitrate, mode, limit);
+    if (result.ok && result.video.size <= limit) {
+      const fitted = fitting ? bitrate : null;
+      scope.postMessage({ type: 'done', video: result.video, name: outName, bitrate: fitted });
       return;
     }
-    bitrate = lowerBitrate(bitrate, candidate.size, limit);
+    const measuredBytes = result.ok ? result.video.size : result.projectedBytes;
+    bitrate = lowerBitrate(bitrate, measuredBytes, limit);
     if (bitrate < LOWEST_BITRATE) {
       throw new RecordingError(`Can't compress this recording down to ${formatLimitMegabytes(limit)}.`);
     }
