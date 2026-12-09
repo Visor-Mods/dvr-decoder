@@ -2,17 +2,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DEFAULT_SETTINGS, encodeArgs, outputName } from '../src/core/args.ts';
-import { presetBitrate } from '../src/core/codecs.ts';
 import { Fields } from '../src/core/fields.ts';
 import { containerBytes, fitBitrate, lowerBitrate } from '../src/core/fit.ts';
 import { FrameSource } from '../src/core/frames.ts';
 import { annexB, parseHvcC } from '../src/core/hevc.ts';
 import { BLACK, FIELD, type Kind, type Lines, LOWER, type Mark, MarkReader, NOLINES, parseMark, REPEAT, UPPER } from '../src/core/marks.ts';
-import { readVideoTrack } from '../src/core/mp4.ts';
-import { muxMp4 } from '../src/core/mux.ts';
 import { type Plan, planSlots, type Slot, spansOf } from '../src/core/plan.ts';
 import type { Recording } from '../src/core/recording.ts';
-import type { ByteSource } from '../src/core/source.ts';
 
 const f = (field: number, lines: Lines, epoch = 1): Mark => ({ lines, kind: FIELD, field, epoch });
 const m = (lines: Lines, kind: Kind, field: number, epoch: number): Mark => ({ lines, kind, field, epoch });
@@ -194,15 +190,15 @@ test('output names', () => {
 
 test('the bitrate that fills a size limit', () => {
   // 10 MB for three minutes of 60 fps: 444 kbit/s would fill it to the byte with zero container overhead.
-  // With 15% single-pass headroom we intentionally undershoot so pass 1 rarely needs a retry.
+  // With 6% two-pass headroom we intentionally undershoot so pass 2 lands under the cap without retrying.
   const kbps = fitBitrate(10e6, 10800, 180)!;
-  assert.ok(kbps > 350 && kbps < 400, String(kbps));
+  assert.ok(kbps > 395 && kbps < 444, String(kbps));
   assert.ok(((kbps * 1000) / 8) * 180 + containerBytes(10800) < 10e6);
   assert.equal(fitBitrate(10e3, 548, 9), null);
   assert.equal(fitBitrate(10e6, 0, 0), null);
-  // After an overshoot, the retry cuts proportionally plus an extra 12% safety margin.
+  // After an overshoot, the retry cuts proportionally plus an extra 7% safety margin.
   assert.ok(lowerBitrate(1000, 10.5e6, 10e6) < (1000 * 10) / 10.5);
-  assert.equal(lowerBitrate(1000, 10_000_001, 10e6), 879);
+  assert.equal(lowerBitrate(1000, 10_000_001, 10e6), 929);
   assert.equal(lowerBitrate(2, 10.01e6, 10e6), 1);
 });
 
@@ -241,89 +237,4 @@ test('the encoder is told a quality, a bitrate, or one of the two runs for a siz
       .slice(0, -3);
   assert.deepEqual(common(first), common(quality));
   assert.deepEqual(common(second), common(quality));
-});
-
-function bytesSource(buf: Uint8Array): ByteSource {
-  return { size: buf.length, read: (offset, length) => buf.subarray(offset, offset + length) };
-}
-
-test('MP4 muxer writes valid faststart files for H.264, H.265, and AV1', async () => {
-  const colour = { matrix: 6, primaries: 6, transfer: 6, range: 1 };
-  const samples = [
-    { data: Uint8Array.from([0, 0, 0, 2, 0x65, 0x88]), key: true, pts: 0, duration: 1001 },
-    { data: Uint8Array.from([0, 0, 0, 2, 0x41, 0x99]), key: false, pts: 1001, duration: 1001 },
-    { data: Uint8Array.from([0, 0, 0, 2, 0x41, 0xaa]), key: false, pts: 2002, duration: 1001 },
-  ];
-
-  // H.264 with avcC
-  const h264Blob = muxMp4(
-    { codec: 'h264', codecString: 'avc1.64001f', width: 640, height: 480, timescale: 60000, sar: [2, 2], colour, description: Uint8Array.from([1, 0x64, 0, 0x1f, 0xff]) },
-    samples,
-  );
-  const h264Bytes = new Uint8Array(await h264Blob.arrayBuffer());
-  const h264Text = Buffer.from(h264Bytes).toString('latin1');
-  assert.ok(h264Text.indexOf('moov') < h264Text.indexOf('mdat'), 'faststart: moov before mdat');
-  const h264Track = readVideoTrack(bytesSource(h264Bytes));
-  assert.equal(h264Track.codec, 'avc1');
-  assert.equal(h264Track.width, 640);
-  assert.equal(h264Track.height, 480);
-  assert.equal(h264Track.timescale, 60000);
-  assert.equal(h264Track.sampleCount, 3);
-  assert.deepEqual(h264Track.pasp, [1, 1]);
-  assert.deepEqual([...h264Track.sync], [1, 0, 0]);
-  assert.equal(h264Track.reordered, false);
-  assert.deepEqual([...h264Bytes.subarray(h264Track.offsets[0]!, h264Track.offsets[0]! + h264Track.sizes[0]!)], [...samples[0]!.data]);
-
-  // H.265 with hvcC and PAL SAR (12:11 -> reduced)
-  const hvcC = Uint8Array.from([1, 1, 0x60, 0, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 93, 0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0, 0x0f, 0]);
-  const h265Blob = muxMp4(
-    { codec: 'h265', codecString: 'hvc1.1.6.L93.B0', width: 640, height: 576, timescale: 50, sar: [12, 10], colour, description: hvcC },
-    samples.map((s, i) => ({ ...s, pts: i, duration: 1 })),
-  );
-  const h265Track = readVideoTrack(bytesSource(new Uint8Array(await h265Blob.arrayBuffer())));
-  assert.equal(h265Track.codec, 'hvc1');
-  assert.deepEqual(h265Track.pasp, [6, 5]);
-  assert.deepEqual([...h265Track.hvcC!], [...hvcC]);
-
-  // AV1 with synthesized av1C (description = null) and Sequence Header OBU in first keyframe
-  const tdObu = [0x12, 0x00]; // temporal delimiter (type=2, has_size=1, size=0)
-  const seqObu = [0x0a, 0x03, 0x00, 0x00, 0x00]; // sequence header (type=1, has_size=1, size=3)
-  const frameObu = [0x32, 0x02, 0xde, 0xad]; // frame (type=6, has_size=1, size=2)
-  const av1Samples = [
-    { data: Uint8Array.from([...tdObu, ...seqObu, ...frameObu]), key: true, pts: 0, duration: 1001 },
-    { data: Uint8Array.from(frameObu), key: false, pts: 1001, duration: 1001 },
-  ];
-  const av1Blob = muxMp4(
-    { codec: 'av1', codecString: 'av01.0.04M.08', width: 640, height: 480, timescale: 60000, sar: [1, 1], colour, description: null },
-    av1Samples,
-  );
-  const av1Bytes = new Uint8Array(await av1Blob.arrayBuffer());
-  const av1Track = readVideoTrack(bytesSource(av1Bytes));
-  assert.equal(av1Track.codec, 'av01');
-  assert.equal(av1Track.sampleCount, 2);
-  const av1cPos = Buffer.from(av1Bytes).indexOf('av1C');
-  assert.ok(av1cPos > 0);
-  // 4-byte av1C header (0x81, 0x04, 0x0c, 0x00) followed by the extracted 5-byte Sequence Header OBU
-  assert.deepEqual([...av1Bytes.subarray(av1cPos + 4, av1cPos + 4 + 9)], [0x81, 0x04, 0x0c, 0x00, ...seqObu]);
-
-  // Reordered B-frame PTS emits ctts and elst
-  const bFrameSamples = [
-    { data: samples[0]!.data, key: true, pts: 0, duration: 1001 },
-    { data: samples[1]!.data, key: false, pts: 2002, duration: 1001 },
-    { data: samples[2]!.data, key: false, pts: 1001, duration: 1001 },
-  ];
-  const bBlob = muxMp4(
-    { codec: 'h264', codecString: 'avc1.64001f', width: 640, height: 480, timescale: 60000, sar: [1, 1], colour, description: Uint8Array.from([1, 0x64, 0, 0x1f, 0xff]) },
-    bFrameSamples,
-  );
-  const bBytes = new Uint8Array(await bBlob.arrayBuffer());
-  assert.equal(readVideoTrack(bytesSource(bBytes)).reordered, true);
-  assert.ok(Buffer.from(bBytes).includes('elst'));
-});
-
-test('quality presets scale target bitrate by codec', () => {
-  assert.ok(presetBitrate('h264', 'high') > presetBitrate('h264', 'balanced'));
-  assert.ok(presetBitrate('h264', 'balanced') > presetBitrate('h264', 'small'));
-  assert.ok(presetBitrate('h264', 'balanced') > presetBitrate('h265', 'balanced'));
-  assert.ok(presetBitrate('h265', 'balanced') > presetBitrate('av1', 'balanced'));
 });

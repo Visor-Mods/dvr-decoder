@@ -1,23 +1,32 @@
 /** The page: a queue of dropped recordings, one worker per recording, and finished files to save or drag out. */
 import './style.css';
-import coreJs from '@ffmpeg/core?url';
-import coreWasm from '@ffmpeg/core/wasm?url';
-import { type Codec, presetBitrate, probeCodecs, type Quality, type SupportedCodec } from '../core/codecs.ts';
+import singleJs from '@ffmpeg/core?url';
+import singleWasm from '@ffmpeg/core/wasm?url';
+import threadedJs from '@ffmpeg/core-mt?url';
+import threadedWasm from '@ffmpeg/core-mt/wasm?url';
+import threadedWorker from '@ffmpeg/core-mt/worker?url';
 import { BYTES_PER_MB, formatClock, formatMegabytes } from '../core/format.ts';
-import type { CoreUrl, JobMessage, JobRequest, Run } from '../worker/protocol.ts';
+import type { CoreUrls, JobMessage, JobRequest, Run } from '../worker/protocol.ts';
 
 type State = 'waiting' | 'reading' | 'loading' | 'converting' | 'done' | 'failed';
 
+const DEFAULT_CRF = 16;
+const MIN_CRF = 0;
+const MAX_CRF = 35;
 const MIN_BITRATE_MBPS = 0.02;
 const MAX_BITRATE_MBPS = 200;
 const KBPS_PER_MBPS = 1000;
+// Beyond ~16 threads on 640x480, x264 gains little while each extra thread spawns a Wasm worker.
+const MAX_THREADS = 16;
+const DEFAULT_THREADS = 4;
 const ETA_MIN_ELAPSED_SECONDS = 1.5; // wait before showing speed/ETA so initial spikes settle
 const ETA_MIN_PROGRESS = 0.02;
 const SAVE_ALL_STAGGER_MS = 300;     // space out downloads so browsers prompt once for multiple files
 
 interface EncodeConfig {
-  codec: SupportedCodec;
-  bitrate: number;
+  preset: string;
+  crf: number;
+  bitrate: number | null;
   maxBytes: number | null;
 }
 
@@ -29,8 +38,6 @@ interface Job {
   config: EncodeConfig | null;
   /** Whether current form settings differ from `config` (tracks when actions need re-rendering). */
   dirty: boolean;
-  /** Codec label captured when conversion started. */
-  codecLabel: string;
   /** Maximum output size in bytes, or null. */
   limit: number | null;
   /** Current encoder pass and when it started. */
@@ -51,14 +58,17 @@ interface Job {
 }
 
 const absolute = (url: string) => new URL(url, location.href).href;
-const core: CoreUrl = { js: absolute(coreJs), wasm: absolute(coreWasm) };
+const cores: CoreUrls = {
+  single: { js: absolute(singleJs), wasm: absolute(singleWasm) },
+  threaded: { js: absolute(threadedJs), wasm: absolute(threadedWasm), worker: absolute(threadedWorker) },
+};
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const drop = $<HTMLElement>('drop');
 const choose = $<HTMLButtonElement>('choose');
 const picker = $<HTMLInputElement>('files');
-const codecSelect = $<HTMLSelectElement>('codec');
-const qualitySelect = $<HTMLSelectElement>('quality');
+const presetSelect = $<HTMLSelectElement>('preset');
+const crfInput = $<HTMLInputElement>('crf');
 const bitrateInput = $<HTMLInputElement>('bitrate');
 const limitInput = $<HTMLInputElement>('limit');
 const list = $<HTMLUListElement>('jobs');
@@ -66,10 +76,17 @@ const results = $<HTMLElement>('results');
 const saveAll = $<HTMLButtonElement>('save-all');
 const notice = $<HTMLParagraphElement>('notice');
 
+const canThread = self.crossOriginIsolated === true && typeof SharedArrayBuffer !== 'undefined';
+const threads = canThread ? Math.min(navigator.hardwareConcurrency || DEFAULT_THREADS, MAX_THREADS) : 1;
+if (!canThread) {
+  notice.textContent =
+    'Running single-threaded because this page was served without cross-origin isolation headers. ' +
+    'Conversion still works, just slower.';
+  notice.hidden = false;
+}
+
 const jobs: Job[] = [];
 let running: Job | null = null;
-let supportedCodecs: SupportedCodec[] = [];
-let probed = false;
 
 function createEl<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -92,47 +109,6 @@ function positive(input: HTMLInputElement): number | null {
   const value = Number(input.value.trim().replace(',', '.'));
   return Number.isFinite(value) && value > 0 ? value : null;
 }
-
-function refreshQualityLabels(): void {
-  const codec = (codecSelect.value || supportedCodecs[0]?.id || 'h264') as Codec;
-  const labels: Record<Quality, string> = {
-    high: `High (${formatMegabits(presetBitrate(codec, 'high'))})`,
-    balanced: `Balanced (${formatMegabits(presetBitrate(codec, 'balanced'))})`,
-    small: `Small (${formatMegabits(presetBitrate(codec, 'small'))})`,
-  };
-  for (const option of Array.from(qualitySelect.options)) {
-    const q = option.value as Quality;
-    if (q in labels) option.textContent = labels[q];
-  }
-}
-
-const codecsReady = probeCodecs().then((found) => {
-  supportedCodecs = found;
-  probed = true;
-  if (!found.length) {
-    codecSelect.disabled = true;
-    qualitySelect.disabled = true;
-    bitrateInput.disabled = true;
-    limitInput.disabled = true;
-    choose.disabled = true;
-    notice.textContent =
-      "Your browser doesn't support native WebCodecs video encoding. " +
-      'Try a recent version of Chrome, Edge, Firefox, or Safari, or use the Python CLI below.';
-    notice.hidden = false;
-  } else {
-    codecSelect.replaceChildren(
-      ...found.map((c) => {
-        const opt = document.createElement('option');
-        opt.value = c.id;
-        opt.textContent = c.label;
-        return opt;
-      }),
-    );
-    refreshQualityLabels();
-  }
-  next();
-  return found;
-});
 
 function add(files: Iterable<File>): void {
   for (const file of files) {
@@ -157,7 +133,6 @@ function add(files: Iterable<File>): void {
       worker: null,
       config: null,
       dirty: false,
-      codecLabel: '',
       limit: null,
       run: { kind: 'encode' },
       runStarted: 0,
@@ -180,34 +155,34 @@ function add(files: Iterable<File>): void {
   next();
 }
 
-function currentConfig(): EncodeConfig | null {
-  const codec = supportedCodecs.find((c) => c.id === codecSelect.value) ?? supportedCodecs[0];
-  if (!codec) return null;
+function currentConfig(): EncodeConfig {
+  const preset = presetSelect.value || 'medium';
+  const rawCrfText = crfInput.value.trim();
+  const rawCrf = Number(rawCrfText);
+  const crf =
+    rawCrfText !== '' && Number.isFinite(rawCrf)
+      ? Math.max(MIN_CRF, Math.min(MAX_CRF, Math.round(rawCrf)))
+      : DEFAULT_CRF;
 
   const customMbps = positive(bitrateInput);
-  let bitrate: number;
+  let bitrate: number | null = null;
   if (customMbps !== null) {
     const clampedMbps = Math.max(MIN_BITRATE_MBPS, Math.min(MAX_BITRATE_MBPS, customMbps));
     bitrate = Math.round(clampedMbps * KBPS_PER_MBPS);
-  } else {
-    const quality = (qualitySelect.value || 'balanced') as Quality;
-    bitrate = presetBitrate(codec.id, quality);
   }
 
   const limitMb = positive(limitInput);
   const maxBytes = limitMb === null ? null : Math.round(limitMb * BYTES_PER_MB);
-  return { codec, bitrate, maxBytes };
+  return { preset, crf, bitrate, maxBytes };
 }
 
 function settingsChanged(job: Job): boolean {
   if (!job.config || job.state === 'waiting') return false;
   const cur = currentConfig();
-  if (!cur) return false;
-  return (
-    cur.codec.id !== job.config.codec.id ||
-    cur.bitrate !== job.config.bitrate ||
-    cur.maxBytes !== job.config.maxBytes
-  );
+  if (cur.preset !== job.config.preset) return true;
+  if (cur.bitrate !== job.config.bitrate) return true;
+  if (cur.maxBytes !== job.config.maxBytes) return true;
+  return cur.bitrate === null && cur.crf !== job.config.crf;
 }
 
 function makeButton(label: string, action: () => void, extraClass = ''): HTMLButtonElement {
@@ -286,7 +261,7 @@ function reencode(job: Job): void {
   if (wasRunning) running = null;
   renderActions(job);
   refreshSaveAll();
-  if (wasRunning && probed) {
+  if (wasRunning) {
     running = job;
     start(job);
     return;
@@ -307,7 +282,7 @@ function remove(job: Job): void {
 }
 
 function next(): void {
-  if (!probed || running) return;
+  if (running) return;
   const job = jobs.find((j) => j.state === 'waiting');
   if (!job) return;
   running = job;
@@ -316,12 +291,7 @@ function next(): void {
 
 function start(job: Job): void {
   const cfg = currentConfig();
-  if (!cfg) {
-    fail(job, "Your browser doesn't support native WebCodecs video encoding.", '');
-    return;
-  }
   job.config = cfg;
-  job.codecLabel = cfg.codec.id === 'h265' ? 'H.265' : cfg.codec.label;
   job.limit = cfg.maxBytes;
   job.state = 'reading';
   job.status.textContent = 'Reading file…';
@@ -348,10 +318,12 @@ function start(job: Job): void {
   };
   const request: JobRequest = {
     file: job.file,
-    codec: cfg.codec,
+    crf: cfg.crf,
     bitrate: cfg.bitrate,
     maxBytes: cfg.maxBytes,
-    core,
+    preset: cfg.preset,
+    threads,
+    cores,
   };
   worker.postMessage(request);
 }
@@ -363,7 +335,7 @@ function handle(job: Job, message: JobMessage): void {
       break;
     case 'loading':
       job.state = 'loading';
-      job.status.textContent = 'Loading deinterlacer…';
+      job.status.textContent = 'Loading FFmpeg…';
       job.bar.removeAttribute('value');
       break;
     case 'plan': {
@@ -392,7 +364,8 @@ function handle(job: Job, message: JobMessage): void {
       const elapsed = (performance.now() - job.runStarted) / 1000; // ms to s
       job.bar.value = share;
       if (share >= 1) {
-        job.status.textContent = 'Finalizing MP4…';
+        job.status.textContent =
+          job.run.kind === 'measure' ? 'Pass 1 of 2: finishing analysis…' : 'Finalizing MP4…';
         break;
       }
       let text = `${doing(job)}… ${Math.floor(share * 100)}%`;
@@ -416,9 +389,11 @@ function handle(job: Job, message: JobMessage): void {
 /** Label for the active encoding pass, placed before the progress percentage. */
 function doing(job: Job): string {
   const { run, limit } = job;
-  if (run.kind === 'encode' || limit === null) return 'Converting';
+  if (limit === null) return 'Converting';
+  if (run.kind === 'measure') return 'Pass 1 of 2: analyzing';
+  if (run.kind === 'encode') return `Pass 2 of 2: encoding (already fits under ${formatMegabytes(limit)})`;
   if (run.attempt === 1) {
-    return `Encoding at ${formatMegabits(run.bitrate)} to fit under ${formatMegabytes(limit)}`;
+    return `Pass 2 of 2: encoding at ${formatMegabits(run.bitrate)} to fit under ${formatMegabytes(limit)}`;
   }
   return `Still over ${formatMegabytes(limit)} — retrying at ${formatMegabits(run.bitrate)}`;
 }
@@ -442,7 +417,7 @@ function finish(job: Job, video: Blob, name: string, bitrate: number | null): vo
       ? ` (${formatMegabits(bitrate)} to fit ${formatMegabytes(job.limit)})`
       : '';
   job.status.textContent =
-    `${job.describe} · ${job.codecLabel} · ${formatMegabytes(video.size)}${fitted} · done in ${formatClock(took)}`;
+    `${job.describe} · ${formatMegabytes(video.size)}${fitted} · done in ${formatClock(took)}`;
 
   renderActions(job);
   refreshSaveAll();
@@ -508,19 +483,16 @@ picker.addEventListener('change', () => {
 });
 $<HTMLFormElement>('settings').addEventListener('submit', (event) => event.preventDefault());
 
-// A custom bitrate overrides the Quality preset.
+// A custom bitrate overrides Quality (CRF).
 const onSettingsChange = () => {
-  qualitySelect.disabled = !supportedCodecs.length || positive(bitrateInput) !== null;
+  crfInput.disabled = positive(bitrateInput) !== null;
   refreshDirtyActions();
 };
-codecSelect.addEventListener('change', () => {
-  refreshQualityLabels();
-  onSettingsChange();
-});
-qualitySelect.addEventListener('change', onSettingsChange);
+presetSelect.addEventListener('change', onSettingsChange);
+crfInput.addEventListener('input', onSettingsChange);
 bitrateInput.addEventListener('input', onSettingsChange);
 limitInput.addEventListener('input', onSettingsChange);
-void codecsReady.then(onSettingsChange);
+onSettingsChange();
 
 window.addEventListener('beforeunload', (event) => {
   if (running) event.preventDefault();

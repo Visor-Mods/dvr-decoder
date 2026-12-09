@@ -2,8 +2,8 @@
 
 Converts unprocessed analog DVR recordings from Visor goggles (`VISR_0001_UNPROCESSED.mp4`) to de-interlaced 480p60 (NTSC) or 576p50 (PAL) MP4 video.
 
-- **Web app:** drop recordings onto the page and save the converted videos. Deinterlacing runs locally via `ffmpeg.wasm` and encoding runs natively via WebCodecs (`VideoEncoder`), so nothing is uploaded.
-- **Command line:** `python/dvr_deinterlace.py` runs the same conversion using your local `ffmpeg`, with additional interlaced, weave, and `mcdeint` modes.
+- **Web app:** drop recordings onto the page and save the converted videos. Everything runs locally in your browser via `ffmpeg.wasm`, so nothing is uploaded.
+- **Command line:** `python/dvr_deinterlace.py` runs the same conversion using your local `ffmpeg`, with additional interlaced, weave, `mcdeint`, and HEVC modes.
 
 ## Why recordings need this
 
@@ -32,33 +32,41 @@ npm run build      # builds the static site into dist/
 npm run preview    # serves dist/ locally
 ```
 
-The web app outputs progressive deinterlaced video (`bwdif`, 59.94 fps for NTSC / 50 fps for PAL) encoded with your browser's native WebCodecs `VideoEncoder`.
+The web app outputs progressive deinterlaced H.264 MP4 video (`bwdif` + `libx264`, 59.94 fps for NTSC / 50 fps for PAL).
 
 | Setting | Options |
 |---|---|
-| Codec | Automatically populated with codecs supported natively by your browser: **H.264**, **H.265 (HEVC)** (when hardware HEVC encode is available), and **AV1** |
-| Quality | Target VBR preset: **High**, **Balanced** (default), or **Small** — target bitrate scales automatically per codec |
-| Bitrate (Mbps) | Optional custom target bitrate; overrides Quality when filled in |
+| Encoding speed | x264 preset: **Fast** (`veryfast`), **Balanced** (`medium`, default), or **Slow (smaller file)** (`slow`) |
+| Quality (CRF) | x264 Constant Rate Factor (`0`–`35`, default `16`); lower values mean higher quality and larger files (`0` is lossless) |
+| Bitrate (Mbps) | Optional custom target bitrate; overrides Quality (CRF) when filled in |
 | Max file size (MB) | Optional file size cap (useful for upload limits); leave empty for no limit |
 
-When a max file size is set, the bitrate is capped to fit under the limit (if the chosen preset or custom bitrate would exceed it). If VBR still nudges over the cap, the encoder automatically retries at a slightly lower bitrate. Megabytes are decimal here (`1 MB = 1,000,000 bytes`), the stricter of the two conventions.
+When a max file size is set, x264 runs two passes: Pass 1 measures the natural size and gathers complexity stats across the whole recording, and Pass 2 allocates bits cleanly across both clean footage and noisy analog static so the output lands comfortably under the cap (preferring a slight undershoot over retrying). Megabytes are decimal here (`1 MB = 1,000,000 bytes`), the stricter of the two conventions.
 
 `VISR_0001_UNPROCESSED.mp4` saves as `VISR_0001.mp4`; any other filename gets `_PROCESSED` appended before `.mp4`.
 
 ### Hosting
 
-`dist/` is a self-contained static site bundling the single-threaded `@ffmpeg/core` build (about 10 MB over the wire). Nothing is fetched from external hosts, and no special cross-origin headers are required — it runs at full speed on plain static hosts like GitHub Pages, Cloudflare Pages, and Netlify.
+`dist/` is a self-contained static site bundling both `@ffmpeg/core` (single-threaded) and `@ffmpeg/core-mt` (multi-threaded) — about 10 MB over the wire for whichever build the browser loads. Nothing is fetched from external hosts.
+
+For multi-threaded encoding (`SharedArrayBuffer`), serve the site with:
+
+```text
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+`public/_headers` includes these headers automatically for Cloudflare Pages and Netlify. On plain static hosts without custom headers (such as GitHub Pages), the app automatically falls back to single-threaded `@ffmpeg/core` and shows a notice.
 
 ### How it works
 
-Each recording runs in its own Web Worker:
+Each recording runs in its own Web Worker with two `ffmpeg.wasm` instances:
 
 1. TypeScript (`src/core`) reads the MP4 index and SEI field marks, then builds the output field plan.
-2. Single-threaded `ffmpeg.wasm` (`@ffmpeg/core`) decodes HEVC field batches and runs FFmpeg's `bwdif` filter in small overlapping chunks (1-frame overlap on each side makes chunked `bwdif` bit-identical to full-stream `bwdif`).
-3. The browser's native WebCodecs `VideoEncoder` encodes the progressive YUV420p `VideoFrame`s to H.264, H.265, or AV1 with async backpressure.
-4. A pure TypeScript MP4 muxer (`src/core/mux.ts`) wraps the encoded chunks into a faststart MP4 (`moov` before `mdat`) with exact frame timestamps, pixel aspect ratio (`pasp`), and color metadata (`colr`).
+2. One `ffmpeg.wasm` instance (`@ffmpeg/core-mt` when cross-origin isolated, otherwise `@ffmpeg/core`) runs `bwdif` + `libx264` for the whole job, pulling woven frames on demand from an Emscripten virtual device.
+3. Whenever the encoder pulls a frame not yet buffered, a single-threaded `@ffmpeg/core` decoder instance decodes the next GOP batch of raw HEVC fields.
 
-Because `ffmpeg.wasm` 0.12.10 hits `"memory access out of bounds"` on its 165th invocation in a single instance, the worker spins up fresh decoder and deinterlacer instances every 64 runs from the already-compiled WebAssembly module.
+Because `ffmpeg.wasm` 0.12.10 hits `"memory access out of bounds"` on its 165th invocation in a single instance, the worker spins up a fresh decoder instance every 64 batches from the already-compiled WebAssembly module.
 
 ## Python CLI
 
@@ -68,7 +76,7 @@ python3 python/dvr_deinterlace.py IN.MP4 --marks      # print field-mark stats w
 python3 python/dvr_deinterlace.py --selftest
 ```
 
-Only needs `ffmpeg` and `ffprobe` on your `PATH` (standard library only, no pip packages). It serves as the reference implementation for field-mark parsing and weaving, and also supports `--mode interlaced`, `--mode weave`, `--mode mcdeint`, and lossless `--crf 0`.
+Only needs `ffmpeg` and `ffprobe` on your `PATH` (standard library only, no pip packages). It serves as the reference implementation for field-mark parsing and weaving, and also supports `--mode interlaced`, `--mode weave`, `--mode mcdeint`, `--codec hevc`, and lossless `--crf 0`.
 
 ## Tests
 
@@ -78,14 +86,14 @@ VISOR_SAMPLES=a.MP4:b.MP4 npm run test:native                    # requires ffmp
 npm run build && VISOR_SAMPLES=a.MP4:b.MP4 npm run test:browser  # also requires Chromium
 ```
 
-- `test` runs the unit test suite, covering all of the Python script's self-test cases, the TypeScript MP4 muxer, and codec preset logic.
+- `test` runs the unit test suite, covering all of the Python script's self-test cases, bitrate budgeting, and encoder arguments.
 - `test:native` runs the TypeScript core and Python script on real recordings and verifies that the field-mark report, woven frames (byte-for-byte), and FFmpeg flags match, plus a lossless frame-by-frame output comparison on the first sample.
-- `test:browser` runs the built site in headless Chromium, verifying every browser-supported WebCodecs codec against `ffprobe` geometry and clean FFmpeg decoding, plus size limits, custom bitrates, and invalid-file errors.
+- `test:browser` runs the built site in headless Chromium, verifying lossless output frame-for-frame against the Python reference, multi-threaded and single-threaded operation, two-pass size limits, custom bitrates, live re-encode controls, and invalid-file errors.
 
-Lossless native test outputs get large (about 10 MB per second of recording). If `/tmp` is mounted in RAM, point `TMPDIR` at a short path on disk (Chromium creates a Unix socket inside it).
+Lossless native and browser test outputs get large (about 10 MB per second of recording). If `/tmp` is mounted in RAM, point `TMPDIR` at a short path on disk (Chromium creates a Unix socket inside it).
 
 ## License
 
 The code in this repository (both the web app and the Python script) is MIT-licensed; see `LICENSE`.
 
-The built site also bundles `@ffmpeg/core` 0.12.10, which is not part of this repository's source. It contains FFmpeg licensed under **GPL-2.0-or-later**. Anyone hosting the built site distributes that binary and is responsible for complying with the GPL; its source is at https://github.com/ffmpegwasm/ffmpeg.wasm.
+The built site also bundles `@ffmpeg/core` and `@ffmpeg/core-mt` 0.12.10, which are not part of this repository's source. They contain FFmpeg and x264 licensed under **GPL-2.0-or-later**. Anyone hosting the built site distributes those binaries and is responsible for complying with the GPL; their source is at https://github.com/ffmpegwasm/ffmpeg.wasm.

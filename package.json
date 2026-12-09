@@ -16,6 +16,7 @@
   },
   "devDependencies": {
     "@ffmpeg/core": "^0.12.10",
+    "@ffmpeg/core-mt": "^0.12.10",
     "@types/node": "^26.6.11",
     "playwright-core": "^1.65.2",
     "typescript": "^7.0.2",

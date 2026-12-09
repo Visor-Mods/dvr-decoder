@@ -7,11 +7,11 @@ export const LOWEST_BITRATE = 20;
 const MP4_HEADER_OVERHEAD_BYTES = 4096;
 const MP4_BYTES_PER_FRAME = 16;
 
-// Margin under the cap because single-pass WebCodecs encoders overshoot by ~4–16% on noisy analog DVR;
-// 15% headroom prefers a slight undershoot on pass 1 over having to re-encode.
-const TARGET_HEADROOM = 0.85;
-// Extra 12% cut beyond the proportional overshoot on retries so a second pass lands cleanly under the cap.
-const RETRY_MARGIN = 0.88;
+// 6% headroom under the cap so 2-pass libx264 reliably lands under the limit on pass 2 without retrying
+// (preferring a slight undershoot over a 3rd encode pass).
+const TARGET_HEADROOM = 0.94;
+// Extra 7% cut beyond proportional overshoot if a retry is ever needed.
+const RETRY_MARGIN = 0.93;
 
 const BITS_PER_BYTE = 8;
 const BITS_PER_KILOBIT = 1000;
