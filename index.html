@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Visor Decoder</title>
+    <meta name="description" content="Convert unprocessed 240p DVR to de-interlaced 480p60 right in your browser — nothing gets uploaded." />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23090c14'/%3E%3Cpath d='M8 2.6 13.4 8 8 13.4 2.6 8Z' fill='none' stroke='%237f98ff' stroke-width='1.6' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <span class="brand-diamond" aria-hidden="true">◇</span>
+          <span class="brand-word">VISOR</span>
+          <span class="brand-sub">DVR Decoder</span>
+        </div>
+        <a class="text-link" href="https://visor.technology" target="_blank" rel="noreferrer">visor.technology</a>
+      </div>
+    </header>
+    <main>
+      <header class="page-head">
+        <h1>Convert unprocessed 240p DVR to de-interlaced 480p60.</h1>
+        <p class="lede">Everything runs locally in your browser, so your files never leave your computer.</p>
+      </header>
+
+      <section class="drop" id="drop" aria-label="Recordings to convert">
+        <p class="drop-title">Drop recordings here</p>
+        <p>or <button type="button" class="link" id="choose">choose files</button></p>
+        <input id="files" type="file" accept="video/mp4,.mp4" multiple hidden />
+      </section>
+
+      <form class="settings" id="settings">
+        <label title="Video codec used by your browser's native WebCodecs encoder. Only codecs supported on this device are listed.">
+          <span>Codec</span>
+          <select id="codec"></select>
+        </label>
+        <label title="Target quality preset. Bitrate adjusts automatically for the selected codec.">
+          <span>Quality</span>
+          <select id="quality">
+            <option value="high">High</option>
+            <option value="balanced" selected>Balanced</option>
+            <option value="small">Small</option>
+          </select>
+        </label>
+        <label title="Optional target average bitrate. Overrides Quality when set — for reference, 4 Mbps is about 30 MB per minute.">
+          <span>Bitrate (Mbps)</span>
+          <input id="bitrate" type="number" min="0.02" max="200" step="any" placeholder="Auto" inputmode="decimal" />
+        </label>
+        <label title="Keep the output under this size (handy for upload limits). Automatically lowers the bitrate if needed.">
+          <span>Max file size (MB)</span>
+          <input id="limit" type="number" min="1" step="any" placeholder="No limit" inputmode="decimal" list="limits" />
+          <datalist id="limits">
+            <option value="10"></option>
+            <option value="25"></option>
+            <option value="50"></option>
+            <option value="100"></option>
+            <option value="500"></option>
+          </datalist>
+        </label>
+      </form>
+
+      <p class="notice" id="notice" hidden></p>
+
+      <section id="results" hidden>
+        <div class="results-head">
+          <h2>Recordings</h2>
+          <button type="button" id="save-all" hidden>Save all</button>
+        </div>
+        <ul id="jobs"></ul>
+      </section>
+
+      <section class="cli" aria-label="Python CLI">
+        <div>
+          <h2>Python CLI</h2>
+          <p>
+            Run the same conversion locally with your own FFmpeg — great for batch scripts, plus interlaced, weave, and
+            <code>mcdeint</code> modes.
+          </p>
+        </div>
+        <a class="button" href="https://github.com/OWNER/visor-dvr-decoder" target="_blank" rel="noreferrer">View on GitHub</a>
+      </section>
+
+      <footer>
+        <p>
+          Deinterlaced with <a href="https://github.com/ffmpegwasm/ffmpeg.wasm" target="_blank" rel="noreferrer">ffmpeg.wasm</a>
+          (GPL-2.0-or-later), encoded natively with WebCodecs.
+        </p>
+      </footer>
+    </main>
+    <script type="module" src="/src/ui/main.ts"></script>
+  </body>
+</html>
