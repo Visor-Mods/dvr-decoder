@@ -17,11 +17,11 @@ To handle this cleanly, the recorder embeds a **field mark** with each frame as 
 |---|---|
 | `1` | Format version |
 | `0`, `1`, or `x` | Field lines stored in this frame: `0` = upper field (even lines `2r`), `1` = lower field (odd lines `2r+1`), `x` = not a single field |
-| `n`, `r`, or `b` | Frame kind: `n` = normal decoded field, `r` = repeated previous frame, `b` = black frame |
+| `n`, `r`, `b`, or `i` | Frame kind: `n` = normal decoded field, `r` = repeated previous frame, `b` = black frame, `i` = leading notice card (omitted from output) |
 | 8 hex digits | Decoder field counter |
 | 8 hex digits | Decoder epoch (field numbers increment by 1 within an epoch; any other step marks a cut) |
 
-Using these marks, the decoder plans what goes into each output field slot: keep the frame as recorded, shift it by half a line (when a repeated frame lands on the opposite parity), output black, or insert a shifted extra field when a cut leaves two same-parity fields side by side. Older recordings made before field marks existed fall back to estimating the starting field order from the image itself, which stays accurate only until the first repeated or dropped frame.
+Using these marks, the decoder plans what goes into each output field slot: omit any leading notice card pictures (while still decoding the card so the first footage picture decodes cleanly), keep normal fields as recorded, shift a repeated frame by half a line when it lands on the opposite parity, output black, or insert a shifted extra field when a cut leaves two same-parity fields side by side. Older recordings made before field marks existed fall back to estimating the starting field order from the image itself, which stays accurate only until the first repeated or dropped frame.
 
 ## Web app
 

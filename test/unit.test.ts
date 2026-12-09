@@ -6,8 +6,8 @@ import { Fields } from '../src/core/fields.ts';
 import { containerBytes, fitBitrate, lowerBitrate } from '../src/core/fit.ts';
 import { FrameSource } from '../src/core/frames.ts';
 import { annexB, parseHvcC } from '../src/core/hevc.ts';
-import { BLACK, FIELD, type Kind, type Lines, LOWER, type Mark, MarkReader, NOLINES, parseMark, REPEAT, UPPER } from '../src/core/marks.ts';
-import { type Plan, planSlots, type Slot, spansOf } from '../src/core/plan.ts';
+import { BLACK, FIELD, type Kind, type Lines, LOWER, type Mark, MarkReader, NOLINES, NOTICE, parseMark, REPEAT, UPPER } from '../src/core/marks.ts';
+import { describe, type Plan, planSlots, type Slot, spansOf } from '../src/core/plan.ts';
 import type { Recording } from '../src/core/recording.ts';
 
 const f = (field: number, lines: Lines, epoch = 1): Mark => ({ lines, kind: FIELD, field, epoch });
@@ -88,6 +88,27 @@ test('a held sample lasting three periods has its middle one moved', () => {
   assert.deepEqual([plan.slots.length, plan.counts.held, plan.counts.shift], [5, 2, 1]);
 });
 
+test('leading notice card pictures are left out regardless of duration', () => {
+  const card = m(NOLINES, NOTICE, 0, 0);
+  const marks = [...new Array<Mark>(60).fill(card), ...Array.from({ length: 6 }, (_, k) => f(100 + k, (k % 2) as Lines))];
+  const plan = planSlots(marks, ones(66));
+  assert.equal(plan.order, UPPER);
+  assert.ok(alternating(plan.slots));
+  assert.deepEqual([plan.slots.length, plan.counts.notice, plan.counts['as-is']], [6, 60, 6]);
+  assert.deepEqual(plan.slots.map((s) => s.picture), [60, 61, 62, 63, 64, 65]);
+
+  // Single notice sample lasting a full second (span 60) gets no slots and counts zero held periods.
+  const singleMarks = [card, f(7, 1), f(8, 0)];
+  const singleSpans = [60, 1, 1];
+  const single = planSlots(singleMarks, singleSpans);
+  assert.equal(single.order, LOWER);
+  assert.deepEqual([single.slots.length, single.counts.notice, single.counts.held], [2, 1, 0]);
+  assert.deepEqual(single.slots[0], { picture: 1, parity: LOWER, make: 'as-is' });
+  assert.match(describe(singleMarks, singleSpans, single), /1 of the notice; 0 places .* 0 held field periods/);
+  assert.match(describe(marks, ones(66), plan), /60 of the notice/);
+  assert.match(describe(marks, ones(66), plan), /60 notice pictures left out/);
+});
+
 test('without any mark the fields alternate from the guess', () => {
   const plan = planSlots(new Array<null>(6).fill(null), ones(6), LOWER);
   assert.equal(plan.order, LOWER);
@@ -99,6 +120,7 @@ test("the mark's bytes, as the recorder writes them", () => {
   const nal = markNal('11r0001a3f100000002');
   assert.deepEqual(parseMark(nal), { lines: LOWER, kind: REPEAT, field: 0x1a3f1, epoch: 2 });
   assert.deepEqual(parseMark(markNal('1xbffffffff00000000')), { lines: NOLINES, kind: BLACK, field: 0xffffffff, epoch: 0 });
+  assert.deepEqual(parseMark(markNal('1xi0000000000000000')), { lines: NOLINES, kind: NOTICE, field: 0, epoch: 0 });
   assert.equal(parseMark(markNal('21r0001a3f100000002')), null);               // another layout version
   assert.equal(parseMark(markNal('11r0001a3g100000002')), null);               // not a number
   const other = nal.slice();

@@ -20,6 +20,10 @@ keeps the recording's timeline: one field period per picture, a held sample as m
 recording cut time out and the fields no longer alternate, one field is put in (made from its neighbour) so
 the two parities stay in step.
 
+A recording may begin with a notice: one second of a card of text that says the file needs this processing
+(plugins/analog-video/src/dvr/g3_dvr_notice.h). Its pictures are marked as the notice and are left out, so the
+output begins with the first field.
+
 A recording without marks (made before the recorder wrote them) is converted by finding, from the pictures,
 which way round its fields alternate. That is right only while nothing was repeated or cut out.
 
@@ -32,7 +36,7 @@ import sys
 
 UUID = bytes.fromhex("a896e984e1f1d6e59b9c78c1a76d69af")
 UPPER, LOWER, NOLINES = 0, 1, 2
-FIELD, REPEAT, BLACK = "n", "r", "b"
+FIELD, REPEAT, BLACK, NOTICE = "n", "r", "b", "i"
 
 # HEVC NAL and Visor field-mark SEI layout constants (ITU-T H.265 Table 7-1 / Annex D).
 NAL_VCL_LIMIT = 32
@@ -99,7 +103,7 @@ def parse_mark(nal):
         return None
 
     lines = {b"0": UPPER, b"1": LOWER}.get(text[1:2], NOLINES)
-    kind = {b"r": REPEAT, b"b": BLACK}.get(text[2:3], FIELD)
+    kind = {b"r": REPEAT, b"b": BLACK, b"i": NOTICE}.get(text[2:3], FIELD)
     return Mark(lines, kind, field, epoch)
 
 
@@ -145,9 +149,10 @@ def plan_slots(marks, spans, first_guess=None):
     marks: per picture its Mark or None; spans: how many field periods each picture lasts in the file.
     Returns (order, slots, counts): order = parity of the first slot, slots = list of
     (picture index, parity wanted, make) where make is 'as-is', 'shift' (the picture's lines moved half a line
-    to the other parity), 'black', or 'insert' (a shifted copy put in as an extra period)."""
+    to the other parity), 'black', or 'insert' (a shifted copy put in as an extra period).
+    A picture of the notice gets no slot, however long it lasts: it is not footage."""
     slots = []
-    counts = {"as-is": 0, "shift": 0, "black": 0, "insert": 0, "unmarked": 0, "held": 0}
+    counts = {"as-is": 0, "shift": 0, "black": 0, "insert": 0, "unmarked": 0, "held": 0, "notice": 0}
     want = None
     last = None
     guess = first_guess
@@ -163,6 +168,9 @@ def plan_slots(marks, spans, first_guess=None):
         want ^= 1
 
     for i, (mark, span) in enumerate(zip(marks, spans)):
+        if mark is not None and mark.kind == NOTICE:
+            counts["notice"] += 1
+            continue
         if mark is None:
             counts["unmarked"] += 1
             if guess is not None:
@@ -335,7 +343,7 @@ def read_marks(path):
 
 
 def describe(marks, spans, counts, order):
-    kinds = {FIELD: 0, REPEAT: 0, BLACK: 0}
+    kinds = {FIELD: 0, REPEAT: 0, BLACK: 0, NOTICE: 0}
     lines = [0, 0, 0]
     jumps = 0
     marked = 0
@@ -352,14 +360,15 @@ def describe(marks, spans, counts, order):
             jumps += 1
         last = m
 
-    held = sum(spans) - len(spans)
+    held = sum(s - 1 for m, s in zip(marks, spans) if m is None or m.kind != NOTICE)
     first_field = "upper" if order == UPPER else "lower"
     return (
         f"{len(marks)} pictures, {marked} marked: {kinds[FIELD]} fields ({lines[UPPER]} upper, {lines[LOWER]} lower, "
-        f"{lines[NOLINES]} without field lines), {kinds[REPEAT]} repeats, {kinds[BLACK]} black; "
+        f"{lines[NOLINES]} without field lines), {kinds[REPEAT]} repeats, {kinds[BLACK]} black, {kinds[NOTICE]} of the notice; "
         f"{jumps} places where the field numbers do not count on; {held} held field periods\n"
         f"output: {first_field} field first, {counts['as-is']} periods as recorded, "
-        f"{counts['shift']} moved half a line, {counts['insert']} put in at a cut, {counts['black']} black"
+        f"{counts['shift']} moved half a line, {counts['insert']} put in at a cut, {counts['black']} black, "
+        f"{counts['notice']} notice pictures left out"
     )
 
 
@@ -420,6 +429,8 @@ def convert(args):
     print(describe(marks, spans, counts, order), file=sys.stderr)
     if args.marks:
         return 0
+    if not slots:
+        sys.exit(f"{args.input}: no footage pictures (only the notice card)")
 
     tb_num, tb_den = (int(x) for x in info["time_base"].split("/"))
     field_rate = f"{tb_den}/{tb_num * tick}"  # one field period is `tick` time-base units
@@ -594,6 +605,29 @@ def selftest():
     marks = [field_mark(1, 0), field_mark(2, 1), field_mark(5, 0)]
     order, slots, c = plan_slots(marks, [1, 3, 1])
     check(alternating(slots) and len(slots) == 5 and c["held"] == 2 and c["shift"] == 1)
+
+    # Leading notice card: gets no output slots regardless of duration; footage indices still count it.
+    card = Mark(NOLINES, NOTICE, 0, 0)
+    marks = [card] * 60 + [field_mark(100 + k, k % 2) for k in range(6)]
+    order, slots, c = plan_slots(marks, [1] * 66)
+    check(order == UPPER and alternating(slots) and len(slots) == 6 and c["notice"] == 60 and c["as-is"] == 6)
+    check([i for i, _, _ in slots] == list(range(60, 66)))
+
+    # Single notice sample lasting a full second (span 60) must not count as held periods.
+    order, slots, c = plan_slots([card, field_mark(7, 1), field_mark(8, 0)], [60, 1, 1])
+    check(order == LOWER and len(slots) == 2 and c["notice"] == 1 and c["held"] == 0 and slots[0] == (1, LOWER, "as-is"))
+
+    summary = describe(
+        [card] * 60 + [field_mark(1, 0)],
+        [1] * 61,
+        {"as-is": 1, "shift": 0, "insert": 0, "black": 0, "notice": 60},
+        UPPER,
+    )
+    check("60 of the notice" in summary and "60 notice pictures left out" in summary)
+
+    notice_nal = bytes([0x4E, 0x01, 5, 35]) + UUID + b"1xi0000000000000000" + b"\x80"
+    nm = parse_mark(notice_nal)
+    check(nm is not None and nm.kind == NOTICE and nm.lines == NOLINES and nm.field == 0 and nm.epoch == 0)
 
     # No marks at all: alternate from the guess.
     order, slots, c = plan_slots([None] * 6, [1] * 6, LOWER)

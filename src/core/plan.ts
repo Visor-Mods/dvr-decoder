@@ -1,5 +1,5 @@
 /** Which picture goes into which field period of the output, and how. */
-import { BLACK, FIELD, LOWER, type Mark, NOLINES, REPEAT, UPPER } from './marks.ts';
+import { BLACK, FIELD, LOWER, type Mark, NOLINES, NOTICE, REPEAT, UPPER } from './marks.ts';
 
 export type Parity = typeof UPPER | typeof LOWER;
 
@@ -30,6 +30,7 @@ interface Counts {
   insert: number;
   unmarked: number;
   held: number;
+  notice: number;
 }
 
 export interface Plan {
@@ -89,10 +90,11 @@ function pyRound(x: number): number {
  *
  * marks: per picture its mark or null; spans: how many field periods each picture lasts in the file;
  * firstGuess: for a file without any mark, the parity of its first picture.
+ * A picture of the notice gets no slot, however long it lasts: it is not footage.
  */
 export function planSlots(marks: (Mark | null)[], spans: number[], firstGuess: Parity | null = null): Plan {
   const slots: Slot[] = [];
-  const counts: Counts = { 'as-is': 0, shift: 0, black: 0, insert: 0, unmarked: 0, held: 0 };
+  const counts: Counts = { 'as-is': 0, shift: 0, black: 0, insert: 0, unmarked: 0, held: 0, notice: 0 };
   let want: Parity | null = null;
   let last: Mark | null = null;
   let guess = firstGuess;
@@ -112,6 +114,10 @@ export function planSlots(marks: (Mark | null)[], spans: number[], firstGuess: P
 
   for (let i = 0; i < marks.length; i++) {
     const mark = marks[i]!;
+    if (mark !== null && mark.kind === NOTICE) {
+      counts.notice++;
+      continue;
+    }
     if (mark === null) {
       counts.unmarked++;
       let parity: number = NOLINES; // single lost mark: take the picture as it comes
@@ -148,7 +154,7 @@ export function planSlots(marks: (Mark | null)[], spans: number[], firstGuess: P
 
 /** Two-line report on the file's field marks and planned output (kept in sync with python/dvr_deinterlace.py). */
 export function describe(marks: (Mark | null)[], spans: number[], plan: Plan): string {
-  const kinds = { [FIELD]: 0, [REPEAT]: 0, [BLACK]: 0 };
+  const kinds = { [FIELD]: 0, [REPEAT]: 0, [BLACK]: 0, [NOTICE]: 0 };
   const lines = [0, 0, 0];
   let jumps = 0;
   let marked = 0;
@@ -164,14 +170,20 @@ export function describe(marks: (Mark | null)[], spans: number[], plan: Plan): s
     last = m;
   }
 
-  const held = spans.reduce((a, b) => a + b, 0) - spans.length;
+  let held = 0;
+  for (let i = 0; i < spans.length; i++) {
+    const m = marks[i];
+    if (m === null || m === undefined || m.kind !== NOTICE) {
+      held += spans[i]! - 1;
+    }
+  }
   const c = plan.counts;
   const firstField = plan.order === UPPER ? 'upper' : 'lower';
   return (
     `${marks.length} pictures, ${marked} marked: ${kinds[FIELD]} fields (${lines[UPPER]} upper, ${lines[LOWER]} lower, ` +
-    `${lines[NOLINES]} without field lines), ${kinds[REPEAT]} repeats, ${kinds[BLACK]} black; ` +
+    `${lines[NOLINES]} without field lines), ${kinds[REPEAT]} repeats, ${kinds[BLACK]} black, ${kinds[NOTICE]} of the notice; ` +
     `${jumps} places where the field numbers do not count on; ${held} held field periods\n` +
     `output: ${firstField} field first, ${c['as-is']} periods as recorded, ` +
-    `${c.shift} moved half a line, ${c.insert} put in at a cut, ${c.black} black`
+    `${c.shift} moved half a line, ${c.insert} put in at a cut, ${c.black} black, ${c.notice} notice pictures left out`
   );
 }

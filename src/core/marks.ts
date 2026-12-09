@@ -5,7 +5,8 @@
  *   1        the layout's version
  *   0|1|x    the picture's lines: 0 = the lines 2r of a frame (upper field), 1 = the lines 2r+1 (lower field),
  *            x = not the lines of one field
- *   n|r|b    n = a field the decoder produced, r = the previous picture again, b = a black picture
+ *   n|r|b|i  n = a field the decoder produced, r = the previous picture again, b = a black picture,
+ *            i = a notice card picture (left out of the output)
  *   8 hex    the decoder's number of the field
  *   8 hex    the decoder's epoch: numbers count on by one per field inside an epoch
  */
@@ -19,7 +20,8 @@ export type Lines = typeof UPPER | typeof LOWER | typeof NOLINES;
 export const FIELD = 'n';
 export const REPEAT = 'r';
 export const BLACK = 'b';
-export type Kind = typeof FIELD | typeof REPEAT | typeof BLACK;
+export const NOTICE = 'i';
+export type Kind = typeof FIELD | typeof REPEAT | typeof BLACK | typeof NOTICE;
 
 export interface Mark {
   lines: Lines;
@@ -48,6 +50,7 @@ const ASCII_NINE = 0x39; // '9'
 const ASCII_A = 0x61;    // 'a'
 const ASCII_B = 0x62;    // 'b'
 const ASCII_F = 0x66;    // 'f'
+const ASCII_I = 0x69;    // 'i'
 const ASCII_R = 0x72;    // 'r'
 
 const UUID = [0xa8, 0x96, 0xe9, 0x84, 0xe1, 0xf1, 0xd6, 0xe5, 0x9b, 0x9c, 0x78, 0xc1, 0xa7, 0x6d, 0x69, 0xaf];
@@ -77,6 +80,7 @@ function parseLines(code: number): Lines {
 function parseKind(code: number): Kind {
   if (code === ASCII_R) return REPEAT;
   if (code === ASCII_B) return BLACK;
+  if (code === ASCII_I) return NOTICE;
   return FIELD;
 }
 

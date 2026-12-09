@@ -144,6 +144,9 @@ async function convert(job: JobRequest): Promise<void> {
   const pictureSize = (recording.width * recording.height * 3) / 2;
   const settings = { mode: 'deint' as const, crf: job.crf, bitrate: job.bitrate, preset: job.preset, threads };
   const conversion = prepare(recording, settings, decoderOf(decoder, recording, source, pictureSize));
+  if (!conversion.plan.slots.length) {
+    throw new RecordingError('This recording only contains the notice card and no footage.');
+  }
   const { fields } = conversion;
   let frames = conversion.frames();
   const fieldRate = recording.track.timescale / recording.tick;
