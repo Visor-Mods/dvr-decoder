@@ -1,4 +1,4 @@
-# Visor Decoder
+# Visor DVR Decoder
 
 Converts unprocessed analog DVR recordings from Visor goggles (`VISR_0001_UNPROCESSED.mp4`) to de-interlaced 480p60 (NTSC) or 576p50 (PAL) MP4 video.
 
