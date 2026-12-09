@@ -1,5 +1,5 @@
 {
-  "name": "visor-decoder",
+  "name": "visor-dvr-decoder",
   "version": "0.1.0",
   "private": true,
   "description": "Convert Visor analog DVR field recordings into full-height MP4 video in the browser.",
