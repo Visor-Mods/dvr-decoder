@@ -16,6 +16,7 @@ import { test } from 'node:test';
 import { DEFAULT_SETTINGS, type EncodeSettings } from '../src/core/args.ts';
 import { guessNote, prepare } from '../src/core/convert.ts';
 import type { Mode } from '../src/core/frames.ts';
+import { knownDate } from '../src/core/mp4.ts';
 import { openRecording } from '../src/core/recording.ts';
 import { WindowedSource } from '../src/core/source.ts';
 import { FileSource, nativeDecoder } from './node-io.ts';
@@ -90,7 +91,16 @@ function open(file: string, settings: EncodeSettings) {
   const source = new FileSource(file);
   const windowed = new WindowedSource(source);
   const recording = openRecording(windowed);
+  recording.created ??= knownDate(Math.floor(fs.statSync(file).mtimeMs));   // as the page does with the dropped file
   return { source, recording, conversion: prepare(recording, settings, nativeDecoder(recording, windowed)) };
+}
+
+/** The date in a file's header as ffprobe reads it, in seconds since 1970, or null when it holds none. */
+function headerSeconds(file: string): number | null {
+  const run = spawnSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream_tags=creation_time', '-of', 'default=nw=1:nk=1', file], { encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  const text = run.stdout.trim();
+  return text ? Date.parse(text) / 1000 : null;
 }
 
 if (!samples.length) test('no recordings given: set VISOR_SAMPLES', { skip: true }, () => {});
@@ -105,6 +115,14 @@ for (const file of samples) {
     source.close();
     const mine = (conversion.guess ? guessNote(conversion.guess) + '\n' : '') + conversion.summary + '\n';
     assert.equal(mine, reference.stderr);
+  });
+
+  test(`${name}: the date in its header`, () => {
+    const source = new FileSource(file);
+    const { created } = openRecording(new WindowedSource(source));
+    source.close();
+    const theirs = headerSeconds(file);
+    assert.equal(created, theirs === null ? null : theirs * 1000);
   });
 
   for (const mode of ['interlaced', 'weave', 'deint'] as Mode[]) {
@@ -177,6 +195,10 @@ if (samples.length) {
       await encodeNatively(file, { mode, crf: 0, bitrate: null, preset: 'ultrafast', threads: 4 }, mine);
       assert.equal(stream(mine), stream(theirs));
       assert.equal(pictures(mine), pictures(theirs));
+      // Both are dated like the recording, the reference script's also as a file.
+      const made = headerSeconds(file) ?? Math.floor(fs.statSync(file).mtimeMs / 1000);
+      assert.deepEqual([headerSeconds(mine), headerSeconds(theirs)], [made, made]);
+      assert.equal(Math.floor(fs.statSync(theirs).mtimeMs / 1000), made);
     });
   }
 }

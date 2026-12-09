@@ -67,13 +67,15 @@ export function encodeArgs(recording: Recording, plan: Plan, settings: EncodeSet
   const bitrate = pass?.run === 2 ? pass.bitrate : settings.bitrate;
   const spend = bitrate === null ? ['-crf', String(settings.crf)] : ['-b:v', `${Math.max(1, Math.round(bitrate))}k`];
   if (pass) spend.push('-pass', String(pass.run), '-passlogfile', pass.log);
+  // The MP4 is dated like the recording, not with the time of converting.
+  const date = recording.created === null ? [] : ['-metadata', `creation_time=${new Date(recording.created).toISOString()}`];
   return [
     '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', `${width}x${2 * height}`, '-framerate', framerate, ...tags,
     '-i', input,
     '-filter_threads', String(Math.min(threads, 4)), '-vf', filters,
     '-c:v', 'libx264', '-threads', String(threads), '-preset', settings.preset, ...spend,
     ...extra, '-x264-params', x264.join(':'),
-    '-pix_fmt', 'yuv420p', ...tags, ...(pass?.run === 1 ? ['-f', 'h264'] : ['-movflags', '+faststart']), output,
+    '-pix_fmt', 'yuv420p', ...tags, ...(pass?.run === 1 ? ['-f', 'h264'] : [...date, '-movflags', '+faststart']), output,
   ];
 }
 

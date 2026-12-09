@@ -137,6 +137,28 @@ function verifyDecodable(file: string): void {
   assert.equal(run.stderr.trim(), '');
 }
 
+/** The date in a file's header as ffprobe reads it, in seconds since 1970, or null when it holds none. */
+function headerSeconds(file: string): number | null {
+  const run = spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'format_tags=creation_time', '-of', 'default=nw=1:nk=1', file], { encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  const text = run.stdout.trim();
+  return text ? Date.parse(text) / 1000 : null;
+}
+
+/** A copy of `file` with no date in its header (as when the goggles' clock was not set), dated `seconds` as a file. */
+function undatedCopy(file: string, seconds: number): string {
+  const bytes = fs.readFileSync(file);
+  for (const box of ['mvhd', 'tkhd', 'mdhd']) {
+    const at = bytes.indexOf(box, 0, 'latin1');
+    assert.ok(at > 0 && bytes[at + 4] === 0, `no ${box} of version 0 in ${file}`);
+    bytes.fill(0, at + 8, at + 16);   // creation and modification, behind the version and flags
+  }
+  const to = path.join(tmp, `undated-${path.basename(file)}`);
+  fs.writeFileSync(to, bytes);
+  fs.utimesSync(to, seconds, seconds);
+  return to;
+}
+
 function referenceLossless(file: string): string {
   const out = path.join(tmp, `reference-${Math.random().toString(36).slice(2)}.mp4`);
   const run = spawnSync('python3', ['-I', script, file, out, '--mode', 'deint', '--crf', '0'], { encoding: 'utf8' });
@@ -171,6 +193,16 @@ if (samples.length) {
     verifyDecodable(saved[0]!);
     verifyDecodable(saved[1]!);
     console.log(`    two files: ${seconds.toFixed(2)} s; ${status.join(' | ')}`);
+  });
+
+  test("the output is dated like the recording: its header's date, or the file's where the header holds none", async () => {
+    const fileDate = Date.UTC(2026, 5, 1, 12, 30, 15) / 1000;
+    const undated = undatedCopy(file, fileDate);
+    assert.equal(headerSeconds(undated), null);
+    const { saved, page } = await convert([file, undated], { crf: 28 });
+    await page.close();
+    assert.equal(headerSeconds(saved[0]!), headerSeconds(file) ?? Math.floor(fs.statSync(file).mtimeMs / 1000));
+    assert.equal(headerSeconds(saved[1]!), fileDate);
   });
 
   test('single-threaded fallback works when served without COOP/COEP headers', async () => {

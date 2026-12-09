@@ -12,6 +12,7 @@ import { containerBytes, fitBitrate, lowerBitrate, LOWEST_BITRATE } from '../cor
 import { formatClock, formatLimitMegabytes } from '../core/format.ts';
 import { UPPER } from '../core/marks.ts';
 import type { Parity } from '../core/plan.ts';
+import { knownDate } from '../core/mp4.ts';
 import { type Batch, batchStream, openRecording, type Recording } from '../core/recording.ts';
 import { type ByteSource, RecordingError, WindowedSource } from '../core/source.ts';
 import { type Core, fileBytes, loadSingle, loadThreaded, readDevice, RUNS_PER_INSTANCE, writeDevice } from './ffmpeg.ts';
@@ -136,6 +137,8 @@ async function convert(job: JobRequest): Promise<void> {
     lastReported = now;
     scope.postMessage({ type: 'reading', done, total });
   });
+  // A header without a date (an older recording, or the goggles' clock was not set): the file's own date stands in.
+  recording.created ??= knownDate(job.file.lastModified);
 
   scope.postMessage({ type: 'loading' });
   const { decoder, encoder, threads } = await loadCores(job);
