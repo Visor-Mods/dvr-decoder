@@ -31,32 +31,40 @@
       </section>
 
       <form class="settings" id="settings">
-        <label title="How fast to encode. Slower presets take longer but produce smaller files at the same quality.">
-          <span>Encoding speed</span>
-          <select id="preset">
-            <option value="veryfast">Fast</option>
-            <option value="medium" selected>Balanced</option>
-            <option value="slow">Slow (smaller file)</option>
+        <label title="Higher quality looks closer to the original recording, with larger file sizes.">
+          <span>Quality</span>
+          <select id="crf">
+            <option value="16" selected>High</option>
+            <option value="20">Balanced</option>
+            <option value="24">Medium</option>
+            <option value="28">Small</option>
+            <option value="0">Lossless</option>
           </select>
         </label>
-        <label title="x264 Constant Rate Factor: lower values mean higher quality and larger files (0 is lossless). 16 is practically indistinguishable from the original and roughly doubles the file size.">
-          <span>Quality (CRF)</span>
-          <input id="crf" type="number" min="0" max="35" step="1" value="16" inputmode="numeric" />
+        <label title="Optional target bitrate. Overrides Quality when set.">
+          <span>Bitrate</span>
+          <select id="bitrate">
+            <option value="" selected>Automatic</option>
+            <option value="1">1 Mbps (~8 MB/min)</option>
+            <option value="2">2 Mbps (~15 MB/min)</option>
+            <option value="4">4 Mbps (~30 MB/min)</option>
+            <option value="6">6 Mbps (~45 MB/min)</option>
+            <option value="8">8 Mbps (~60 MB/min)</option>
+            <option value="12">12 Mbps (~90 MB/min)</option>
+            <option value="20">20 Mbps (~150 MB/min)</option>
+          </select>
         </label>
-        <label title="Optional target average bitrate. Overrides Quality (CRF) when set — for reference, 4 Mbps is about 30 MB per minute.">
-          <span>Bitrate (Mbps)</span>
-          <input id="bitrate" type="number" min="0.02" max="200" step="any" placeholder="Auto (CRF)" inputmode="decimal" />
-        </label>
-        <label title="Keep the output under this size (handy for upload limits). Uses two-pass encoding, starting with a quick pass to estimate size.">
-          <span>Max file size (MB)</span>
-          <input id="limit" type="number" min="1" step="any" placeholder="No limit" inputmode="decimal" list="limits" />
-          <datalist id="limits">
-            <option value="10"></option>
-            <option value="25"></option>
-            <option value="50"></option>
-            <option value="100"></option>
-            <option value="500"></option>
-          </datalist>
+        <label title="Keep the output under this size (handy for upload limits like Discord or email).">
+          <span>Max file size</span>
+          <select id="limit">
+            <option value="" selected>No limit</option>
+            <option value="10">10 MB (Discord)</option>
+            <option value="25">25 MB (Email)</option>
+            <option value="50">50 MB (Nitro Basic)</option>
+            <option value="100">100 MB</option>
+            <option value="250">250 MB</option>
+            <option value="500">500 MB (Nitro)</option>
+          </select>
         </label>
       </form>
 
@@ -74,8 +82,8 @@
         <div>
           <h2>Python CLI</h2>
           <p>
-            Run the same conversion locally with your own FFmpeg — great for batch scripts, plus interlaced, weave,
-            <code>mcdeint</code>, and HEVC modes.
+            Need full control, batch scripts, or interlaced, weave, <code>mcdeint</code>, and HEVC modes? Use the local
+            Python CLI with your own FFmpeg.
           </p>
         </div>
         <a class="button" href="https://github.com/Visor-Mods/dvr-decoder" target="_blank" rel="noreferrer">View on GitHub</a>

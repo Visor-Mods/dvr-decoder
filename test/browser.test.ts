@@ -65,7 +65,6 @@ after(async () => {
 });
 
 interface Settings {
-  preset?: string;
   crf?: number;
   /** Mbps. */
   bitrate?: number;
@@ -74,16 +73,26 @@ interface Settings {
   server?: 'isolated' | 'plain';
 }
 
+/** Selects `value` in a dropdown, adding a temporary option when testing arbitrary values (e.g. tight size caps). */
+async function chooseOption(page: Page, selector: string, value: string): Promise<void> {
+  await page.locator(selector).evaluate((el, val) => {
+    const select = el as HTMLSelectElement;
+    if (!Array.from(select.options).some((opt) => opt.value === val)) {
+      select.add(new Option(val, val));
+    }
+  }, value);
+  await page.selectOption(selector, value);
+}
+
 /** Uploads `files` on the page and returns the downloaded paths and UI status lines. */
 async function convert(files: string[], settings: Settings): Promise<{ saved: string[]; status: string[]; page: Page; seconds: number }> {
   const page = await browser.newPage();
   const problems: string[] = [];
   page.on('pageerror', (error) => problems.push(error.message));
   await page.goto(address(settings.server ?? 'isolated'));
-  if (settings.preset) await page.selectOption('#preset', settings.preset);
-  if (settings.crf !== undefined) await page.fill('#crf', String(settings.crf));
-  if (settings.bitrate !== undefined) await page.fill('#bitrate', String(settings.bitrate));
-  if (settings.limit !== undefined) await page.fill('#limit', String(settings.limit));
+  if (settings.crf !== undefined) await page.selectOption('#crf', String(settings.crf));
+  if (settings.bitrate !== undefined) await page.selectOption('#bitrate', String(settings.bitrate));
+  if (settings.limit !== undefined) await chooseOption(page, '#limit', String(settings.limit));
   const started = Date.now();
   await page.setInputFiles('#files', files);
   await page.waitForFunction((n) => document.querySelectorAll('.job.done, .job.failed').length === n, files.length, {
@@ -142,7 +151,7 @@ for (const file of samples) {
 
   test(`${name}: lossless browser output matches the Python reference frame for frame`, async () => {
     const theirs = referenceLossless(file);
-    const { saved, status, page, seconds } = await convert([file], { crf: 0, preset: 'veryfast' });
+    const { saved, status, page, seconds } = await convert([file], { crf: 0 });
     await page.close();
     assert.equal(stream(saved[0]!), stream(theirs));
     assert.equal(pictures(saved[0]!), pictures(theirs));
@@ -165,7 +174,7 @@ if (samples.length) {
   });
 
   test('single-threaded fallback works when served without COOP/COEP headers', async () => {
-    const { saved, status, page, seconds } = await convert([file], { preset: 'veryfast', server: 'plain' });
+    const { saved, status, page, seconds } = await convert([file], { server: 'plain' });
     assert.equal(await page.locator('#notice').isVisible(), true);
     await page.close();
     verifyDecodable(saved[0]!);
@@ -173,12 +182,12 @@ if (samples.length) {
   });
 
   test('a size limit caps the output cleanly via 2-pass x264, and leaves loose limits alone', async () => {
-    const free = await convert([file], { crf: 16, preset: 'veryfast' });
+    const free = await convert([file], { crf: 16 });
     await free.page.close();
     const size = fs.statSync(free.saved[0]!).size;
 
     const megabytes = Number((size / 2e6).toFixed(2));
-    const tight = await convert([file], { crf: 16, preset: 'veryfast', limit: megabytes });
+    const tight = await convert([file], { crf: 16, limit: megabytes });
     await tight.page.close();
     const fitted = fs.statSync(tight.saved[0]!).size;
     assert.ok(fitted <= megabytes * 1e6, `${fitted} bytes with a limit of ${megabytes} MB`);
@@ -186,13 +195,13 @@ if (samples.length) {
     verifyDecodable(tight.saved[0]!);
     console.log(`    capped: ${fitted} bytes under ${megabytes} MB (${tight.seconds.toFixed(2)} s)`);
 
-    const loose = await convert([file], { crf: 16, preset: 'veryfast', limit: 500 });
+    const loose = await convert([file], { crf: 16, limit: 500 });
     await loose.page.close();
     assert.doesNotMatch(loose.status[0]!, /to fit/);
   });
 
-  test('a custom bitrate disables the CRF input', async () => {
-    const { saved, status, page } = await convert([file], { bitrate: 1.5, preset: 'veryfast' });
+  test('a custom bitrate disables the Quality dropdown', async () => {
+    const { saved, status, page } = await convert([file], { bitrate: 2 });
     assert.equal(await page.locator('#crf').isDisabled(), true);
     await page.close();
     verifyDecodable(saved[0]!);
@@ -200,17 +209,17 @@ if (samples.length) {
   });
 
   test('changing settings after encoding reveals Re-encode and re-encodes with the new settings', async () => {
-    const { saved: first, page } = await convert([file], { crf: 16, preset: 'veryfast' });
+    const { saved: first, page } = await convert([file], { crf: 16 });
     const reencodeBtn = page.getByRole('button', { name: 'Re-encode' });
     assert.equal(await reencodeBtn.count(), 0);
 
-    await page.fill('#crf', '30');
+    await page.selectOption('#crf', '28');
     assert.equal(await reencodeBtn.isVisible(), true);
 
-    await page.fill('#crf', '16');
+    await page.selectOption('#crf', '16');
     assert.equal(await reencodeBtn.count(), 0);
 
-    await page.fill('#crf', '30');
+    await page.selectOption('#crf', '28');
     assert.equal(await reencodeBtn.isVisible(), true);
 
     await reencodeBtn.click();
@@ -221,15 +230,15 @@ if (samples.length) {
     await download.saveAs(out);
     await page.close();
     verifyDecodable(out);
-    assert.ok(fs.statSync(out).size < fs.statSync(first[0]!).size, 'CRF 30 should be smaller than CRF 16');
+    assert.ok(fs.statSync(out).size < fs.statSync(first[0]!).size, 'Small (CRF 28) should be smaller than High (CRF 16)');
   });
 
   test('changing settings during encoding reveals Cancel & re-encode and restarts with new settings', async () => {
     const page = await browser.newPage();
     await page.goto(address('isolated'));
-    await page.selectOption('#preset', 'slow');
+    await page.selectOption('#crf', '16');
     await page.setInputFiles('#files', [file]);
-    await page.selectOption('#preset', 'veryfast');
+    await page.selectOption('#crf', '28');
     const cancelReencode = page.getByRole('button', { name: 'Cancel & re-encode' });
     const reencode = page.getByRole('button', { name: 'Re-encode' });
     const activeBtn = (await cancelReencode.count()) > 0 ? cancelReencode : reencode;
@@ -244,7 +253,7 @@ if (samples.length) {
   test('a size limit that leaves no room for video is refused', async () => {
     const page = await browser.newPage();
     await page.goto(address('isolated'));
-    await page.fill('#limit', '0.01');
+    await chooseOption(page, '#limit', '0.01');
     await page.setInputFiles('#files', [file]);
     await page.waitForFunction(() => document.querySelectorAll('.job.failed').length === 1, undefined, { timeout: 60_000 });
     const status = await page.locator('.job-status').allTextContents();

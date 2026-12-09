@@ -36,10 +36,9 @@ The web app outputs progressive deinterlaced H.264 MP4 video (`bwdif` + `libx264
 
 | Setting | Options |
 |---|---|
-| Encoding speed | x264 preset: **Fast** (`veryfast`), **Balanced** (`medium`, default), or **Slow (smaller file)** (`slow`) |
-| Quality (CRF) | x264 Constant Rate Factor (`0`–`35`, default `16`); lower values mean higher quality and larger files (`0` is lossless) |
-| Bitrate (Mbps) | Optional custom target bitrate; overrides Quality (CRF) when filled in |
-| Max file size (MB) | Optional file size cap (useful for upload limits); leave empty for no limit |
+| Quality | **High** (CRF 16, default), **Balanced** (CRF 20), **Medium** (CRF 24), **Small** (CRF 28), or **Lossless** (CRF 0) |
+| Bitrate | **Automatic** (default, uses Quality) or a target bitrate from **1 Mbps** to **20 Mbps** |
+| Max file size | **No limit** (default) or an upload-friendly cap (**10 MB** to **500 MB**) |
 
 When a max file size is set, x264 runs two passes: Pass 1 measures the natural size and gathers complexity stats across the whole recording, and Pass 2 allocates bits cleanly across both clean footage and noisy analog static so the output lands comfortably under the cap (preferring a slight undershoot over retrying). Megabytes are decimal here (`1 MB = 1,000,000 bytes`), the stricter of the two conventions.
 
