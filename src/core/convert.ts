@@ -6,7 +6,7 @@ import { UPPER } from './marks.ts';
 import { describe, type Parity, type Plan, planSlots } from './plan.ts';
 import type { Batch, Recording } from './recording.ts';
 
-export interface Conversion {
+interface Conversion {
   fields: Fields;
   plan: Plan;
   /** The frames from the first one on. Every run of the encoder takes its own. */

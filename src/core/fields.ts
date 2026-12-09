@@ -3,6 +3,10 @@ import { LOWER, UPPER } from './marks.ts';
 import type { Parity } from './plan.ts';
 import { RecordingError } from './source.ts';
 
+// ITU-R BT.601 studio-range black: Y = 16, neutral Cb/Cr = 128.
+const LIMITED_RANGE_BLACK_Y = 16;
+const NEUTRAL_CHROMA = 128;
+
 export class Fields {
   readonly w: number;
   readonly h: number;
@@ -15,16 +19,25 @@ export class Fields {
   private readonly planes: [number, number, number][];
 
   constructor(width: number, height: number) {
-    if (width % 2 || height % 2 || width <= 0 || height <= 0) throw new RecordingError(`Unsupported video dimensions (${width}×${height}).`);
+    if (width % 2 || height % 2 || width <= 0 || height <= 0) {
+      throw new RecordingError(`Unsupported video dimensions (${width}×${height}).`);
+    }
     this.w = width;
     this.h = height;
-    const cw = width / 2;
-    const ch = height / 2;
+    const chromaWidth = width / 2;
+    const chromaHeight = height / 2;
     const ysize = width * height;
-    this.size = ysize + 2 * cw * ch;
+    const chromaSize = chromaWidth * chromaHeight;
+    this.size = ysize + 2 * chromaSize;
     this.frameSize = 2 * this.size;
-    this.planes = [[0, width, height], [ysize, cw, ch], [ysize + cw * ch, cw, ch]];
-    this.black = new Uint8Array(this.size).fill(16, 0, ysize).fill(128, ysize);
+    this.planes = [
+      [0, width, height],
+      [ysize, chromaWidth, chromaHeight],
+      [ysize + chromaSize, chromaWidth, chromaHeight],
+    ];
+    this.black = new Uint8Array(this.size);
+    this.black.fill(LIMITED_RANGE_BLACK_Y, 0, ysize);
+    this.black.fill(NEUTRAL_CHROMA, ysize);
   }
 
   /** Writes `picture` moved half a line, onto the lines of parity `to`, into `out`. */
@@ -32,11 +45,11 @@ export class Fields {
     for (const [at, row, rows] of this.planes) {
       const end = at + row * rows;
       if (to === LOWER) {
-        // Half a line down: the mean of each line and the one below it; the last line stays.
+        // Half a line down: average each row with the row below it; keep the last row.
         for (let i = at; i < end - row; i++) out[i] = (picture[i]! + picture[i + row]! + 1) >> 1;
         out.set(picture.subarray(end - row, end), end - row);
       } else {
-        // Half a line up: the first line stays; each other is the mean of the line above it and itself.
+        // Half a line up: keep the first row; average each remaining row with the row above it.
         out.set(picture.subarray(at, at + row), at);
         for (let i = at + row; i < end; i++) out[i] = (picture[i - row]! + picture[i]! + 1) >> 1;
       }

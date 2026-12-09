@@ -57,13 +57,16 @@ export async function loadSingle(js: string, wasm: string): Promise<() => Core> 
   };
 }
 
+// Arbitrary unused Emscripten virtual character-device major number for read/write streams.
+const VIRTUAL_DEVICE_MAJOR = 71;
+
 /** Device minor numbers must be unique within each Emscripten core instance. */
 const devices = new WeakMap<Core, number>();
 
 function nextDevice(core: Core): number {
   const made = devices.get(core) ?? 0;
   devices.set(core, made + 1);
-  return core.FS.makedev(71, made);
+  return core.FS.makedev(VIRTUAL_DEVICE_MAJOR, made);
 }
 
 /** Creates a virtual file at `path` that streams bytes from `read` into ffmpeg. */

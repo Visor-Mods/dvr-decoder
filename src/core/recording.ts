@@ -5,10 +5,16 @@ import { readVideoTrack, type VideoTrack } from './mp4.ts';
 import { spansOf } from './plan.ts';
 import { type ByteSource, RecordingError } from './source.ts';
 
-/** Pictures decoded at a time, when key pictures allow it: 28 MB of 640 x 240 pictures. */
-export const BATCH_PICTURES = 120;
-/** A run without a key picture longer than this is not decoded: it would not fit in memory. */
+/** Pictures decoded at a time, when key pictures allow it: ~28 MB of 640x240 YUV420p fields. */
+const BATCH_PICTURES = 120;
+/** A GOP longer than this is rejected so decoding stays within browser Wasm memory. */
 const MAX_RUN = 1800;
+
+const NTSC_FIELD_HEIGHT = 240;
+const PAL_FIELD_HEIGHT = 288;
+const NTSC_FRAME_HEIGHT = 480;
+const PAL_FRAME_HEIGHT = 576;
+const H273_UNSPECIFIED = 2;
 
 /** A run of pictures that starts at a key picture. */
 export interface Batch {
@@ -49,17 +55,20 @@ export function openRecording(src: ByteSource, progress?: (done: number, total: 
   const track = readVideoTrack(src);
   const { width, height } = track;
   if (track.codec !== 'hvc1' && track.codec !== 'hev1') {
-    throw new RecordingError(
-      height === 480 || height === 576
-        ? `Expected a raw HEVC recording from the goggles, but got ${CODEC_NAMES[track.codec] ?? track.codec} video — this file looks like it's already been processed.`
-        : `Expected a raw HEVC recording from the goggles, but got ${CODEC_NAMES[track.codec] ?? track.codec} video.`,
-    );
+    const codecName = CODEC_NAMES[track.codec] ?? track.codec;
+    const looksProcessed = height === NTSC_FRAME_HEIGHT || height === PAL_FRAME_HEIGHT;
+    const message = looksProcessed
+      ? `Expected a raw HEVC recording from the goggles, but got ${codecName} video — this file looks like it's already been processed.`
+      : `Expected a raw HEVC recording from the goggles, but got ${codecName} video.`;
+    throw new RecordingError(message);
   }
-  if (height !== 240 && height !== 288) {
+  if (height !== NTSC_FIELD_HEIGHT && height !== PAL_FIELD_HEIGHT) {
     throw new RecordingError(`Got ${width}×${height} video, but expected raw field recordings (240 or 288 pixels tall).`);
   }
   if (!track.hvcC) throw new RecordingError("This file's video header looks corrupted.");
-  if (track.reordered) throw new RecordingError("This video uses reordered frames, which Visor DVR recordings don't produce.");
+  if (track.reordered) {
+    throw new RecordingError("This video uses reordered frames, which Visor DVR recordings don't produce.");
+  }
   if (!track.sampleCount) throw new RecordingError('This file contains no video frames.');
   const config = parseHvcC(track.hvcC);
 
@@ -67,7 +76,9 @@ export function openRecording(src: ByteSource, progress?: (done: number, total: 
   const last = track.sampleCount - 1;
   const total = track.offsets[last]! + track.sizes[last]!;
   for (let i = 0; i < track.sampleCount; i++) {
-    if (!reader.sample(src.read(track.offsets[i]!, track.sizes[i]!))) throw new RecordingError(`Frame ${i + 1} looks corrupted.`);
+    if (!reader.sample(src.read(track.offsets[i]!, track.sizes[i]!))) {
+      throw new RecordingError(`Frame ${i + 1} looks corrupted.`);
+    }
     if (progress && (i & 255) === 0) progress(track.offsets[i]!, total);
   }
   if (reader.marks.length !== track.sampleCount) {
@@ -76,7 +87,7 @@ export function openRecording(src: ByteSource, progress?: (done: number, total: 
 
   const { spans, tick } = spansOf(track.deltas);
   const vui = config.sps ? parseSpsVui(config.sps) : null;
-  const tag = (v: number | null | undefined) => (v === null || v === undefined || v === 2 ? null : v);
+  const tag = (v: number | null | undefined) => (v === null || v === undefined || v === H273_UNSPECIFIED ? null : v);
   const colour: Colour = {
     matrix: tag(vui?.matrix),
     primaries: tag(vui?.primaries),

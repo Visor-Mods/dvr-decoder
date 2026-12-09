@@ -4,11 +4,10 @@ import type { Colour } from './recording.ts';
 export type Codec = 'h264' | 'h265' | 'av1';
 export type Quality = 'high' | 'balanced' | 'small';
 
-/** What the UI needs to know about a natively supported codec. */
+/** A codec confirmed as supported by VideoEncoder.isConfigSupported(). */
 export interface SupportedCodec {
   id: Codec;
   label: string;
-  /** Exact WebCodecs codec string confirmed by VideoEncoder.isConfigSupported(). */
   codecString: string;
   bitrateMode: VideoEncoderBitrateMode;
   latencyMode: LatencyMode | undefined;
@@ -17,13 +16,13 @@ export interface SupportedCodec {
 interface CodecSpec {
   id: Codec;
   label: string;
-  /** Candidate WebCodecs strings in preference order (all Level 3.1+ for 480p60 and 576p50). */
+  /** Candidate WebCodecs strings in preference order (all Level 3.0/3.1+ for 480p60 and 576p50). */
   candidates: string[];
-  /** Default target bitrates (kbit/s) for 480p60 / 576p50 analog DVR. */
+  /** Default target bitrates (kbit/s) tuned for 480p60 / 576p50 noisy analog DVR. */
   bitrates: Record<Quality, number>;
 }
 
-export const CODEC_SPECS: readonly CodecSpec[] = [
+const CODEC_SPECS: readonly CodecSpec[] = [
   {
     id: 'h264',
     label: 'H.264',
@@ -44,11 +43,37 @@ export const CODEC_SPECS: readonly CodecSpec[] = [
   },
 ];
 
-export function codecSpec(id: Codec): CodecSpec {
+// NTSC probe geometry (640x480@60 = 18.43M px/s, matching PAL 640x576@50's pixel rate).
+const PROBE_WIDTH = 640;
+const PROBE_HEIGHT = 480;
+const PROBE_FPS = 60;
+
+const BITRATE_MODES: readonly VideoEncoderBitrateMode[] = ['variable', 'constant'];
+const LATENCY_MODES: readonly (LatencyMode | undefined)[] = ['quality', undefined];
+
+// ITU-T H.273 colour code tables mapped to WebCodecs enum strings.
+const PRIMARIES_BY_CODE: Record<number, VideoColorPrimaries> = {
+  1: 'bt709',
+  5: 'bt470bg',
+  6: 'smpte170m',
+};
+const TRANSFER_BY_CODE: Record<number, VideoTransferCharacteristics> = {
+  1: 'bt709',
+  6: 'smpte170m',
+  13: 'iec61966-2-1',
+};
+const MATRIX_BY_CODE: Record<number, VideoMatrixCoefficients> = {
+  1: 'bt709',
+  5: 'bt470bg',
+  6: 'smpte170m',
+};
+const H273_FULL_RANGE = 2;
+
+function codecSpec(id: Codec): CodecSpec {
   return CODEC_SPECS.find((c) => c.id === id) ?? CODEC_SPECS[0]!;
 }
 
-/** Target bitrate in kbit/s for a codec + quality preset. */
+/** Target bitrate in kbit/s for a codec and quality preset. */
 export function presetBitrate(codec: Codec, quality: Quality): number {
   return codecSpec(codec).bitrates[quality];
 }
@@ -68,50 +93,55 @@ export function encoderConfig(options: {
     codec: options.codecString,
     width: options.width,
     height: options.height,
-    bitrate: Math.round(options.bitrateKbps * 1000),
+    bitrate: Math.round(options.bitrateKbps * 1000), // kbit/s to bit/s
     framerate: options.framerate,
     bitrateMode: options.bitrateMode,
     hardwareAcceleration: 'no-preference',
   };
   if (options.latencyMode) config.latencyMode = options.latencyMode;
   if (options.codec === 'h264') config.avc = { format: 'avc' };
-  if (options.codec === 'h265') (config as VideoEncoderConfig & { hevc?: { format: string } }).hevc = { format: 'hevc' };
+  if (options.codec === 'h265') {
+    (config as VideoEncoderConfig & { hevc?: { format: string } }).hevc = { format: 'hevc' };
+  }
   return config;
 }
 
-/** Probes which codecs this browser's VideoEncoder supports for 640x480@60 / 640x576@50. */
+async function probeCodec(spec: CodecSpec): Promise<SupportedCodec | null> {
+  for (const codecString of spec.candidates) {
+    for (const bitrateMode of BITRATE_MODES) {
+      for (const latencyMode of LATENCY_MODES) {
+        const cfg = encoderConfig({
+          codec: spec.id,
+          codecString,
+          width: PROBE_WIDTH,
+          height: PROBE_HEIGHT,
+          bitrateKbps: spec.bitrates.balanced,
+          framerate: PROBE_FPS,
+          bitrateMode,
+          latencyMode,
+        });
+        try {
+          const result = await VideoEncoder.isConfigSupported(cfg);
+          if (result.supported) {
+            return { id: spec.id, label: spec.label, codecString, bitrateMode, latencyMode };
+          }
+        } catch {
+          // Try the next candidate or option combination.
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/** Probes which codecs this browser's VideoEncoder supports at 640x480@60. */
 export async function probeCodecs(): Promise<SupportedCodec[]> {
-  if (typeof VideoEncoder === 'undefined' || typeof VideoEncoder.isConfigSupported !== 'function') return [];
+  if (typeof VideoEncoder === 'undefined' || typeof VideoEncoder.isConfigSupported !== 'function') {
+    return [];
+  }
   const supported: SupportedCodec[] = [];
   for (const spec of CODEC_SPECS) {
-    let found: SupportedCodec | null = null;
-    for (const codecString of spec.candidates) {
-      for (const bitrateMode of ['variable', 'constant'] as VideoEncoderBitrateMode[]) {
-        for (const latencyMode of ['quality', undefined] as (LatencyMode | undefined)[]) {
-          try {
-            const ntsc = await VideoEncoder.isConfigSupported(
-              encoderConfig({
-                codec: spec.id,
-                codecString,
-                width: 640,
-                height: 480,
-                bitrateKbps: spec.bitrates.balanced,
-                framerate: 60,
-                bitrateMode,
-                latencyMode,
-              }),
-            );
-            if (!ntsc.supported) continue;
-            found = { id: spec.id, label: spec.label, codecString, bitrateMode, latencyMode };
-            break;
-          } catch {
-            // Try the next candidate or option combination.
-          }
-        }
-        if (found) break;
-      }
-      if (found) break;
-    }
+    const found = await probeCodec(spec);
     if (found) supported.push(found);
   }
   return supported;
@@ -119,11 +149,8 @@ export async function probeCodecs(): Promise<SupportedCodec[]> {
 
 /** Maps ITU-T H.273 colour tags from the recording onto WebCodecs VideoColorSpaceInit. */
 export function videoColorSpace(colour: Colour): VideoColorSpaceInit {
-  const primaries: VideoColorPrimaries | null =
-    colour.primaries === 1 ? 'bt709' : colour.primaries === 5 ? 'bt470bg' : colour.primaries === 6 ? 'smpte170m' : null;
-  const transfer: VideoTransferCharacteristics | null =
-    colour.transfer === 1 ? 'bt709' : colour.transfer === 6 ? 'smpte170m' : colour.transfer === 13 ? 'iec61966-2-1' : null;
-  const matrix: VideoMatrixCoefficients | null =
-    colour.matrix === 1 ? 'bt709' : colour.matrix === 5 ? 'bt470bg' : colour.matrix === 6 ? 'smpte170m' : null;
-  return { primaries, transfer, matrix, fullRange: colour.range === 2 };
+  const primaries = colour.primaries !== null ? PRIMARIES_BY_CODE[colour.primaries] ?? null : null;
+  const transfer = colour.transfer !== null ? TRANSFER_BY_CODE[colour.transfer] ?? null : null;
+  const matrix = colour.matrix !== null ? MATRIX_BY_CODE[colour.matrix] ?? null : null;
+  return { primaries, transfer, matrix, fullRange: colour.range === H273_FULL_RANGE };
 }

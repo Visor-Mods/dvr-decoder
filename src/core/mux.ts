@@ -11,7 +11,7 @@ export interface MuxSample {
   duration: number;
 }
 
-export interface MuxConfig {
+interface MuxConfig {
   codec: Codec;
   codecString: string;
   width: number;
@@ -23,6 +23,37 @@ export interface MuxConfig {
   /** Raw codec config box payload (avcC, hvcC, or av1C), if provided by WebCodecs. */
   description: Uint8Array | null;
 }
+
+// ISO/IEC 14496-12 (ISOBMFF) constants.
+const UINT32_MAX = 0xffffffff;
+const UINT32_MODULO = 4294967296;      // 2^32 for splitting 64-bit box sizes/timestamps
+const FTYP_MINOR_VERSION = 0x00000200; // standard minor_version 512 for isom
+const FIXED_16_16_ONE = 0x00010000;    // 1.0 in 16.16 fixed point (rate, matrix scale, display scale)
+const FIXED_2_30_ONE = 0x40000000;     // 1.0 in 2.30 fixed point (bottom-right matrix element)
+const FIXED_8_8_ONE = 0x0100;          // 1.0 in 8.8 fixed point (mvhd volume)
+const DPI_72_FIXED = 0x00480000;       // 72.0 dpi in 16.16 fixed point (VisualSampleEntry)
+const COLOR_DEPTH_24 = 0x0018;         // 24-bit colour without alpha (VisualSampleEntry)
+const LANGUAGE_UND = 0x55c4;           // ISO-639-2/T "und" packed into three 5-bit codes
+const TKHD_ENABLED_IN_MOVIE = 3;       // track_enabled (1) | track_in_movie (2)
+const BOX_HEADER_BYTES = 8;
+const BOX_EXTENDED_HEADER_BYTES = 16;
+
+// ITU-T H.273 / MP4 colr box constants.
+const H273_UNSPECIFIED = 2;
+const H273_FULL_RANGE = 2;
+const COLR_FULL_RANGE_FLAG = 0x80;
+
+// AV1-ISOBMFF av1C configuration record constants (Section 2.3.3).
+const OBU_SEQUENCE_HEADER = 1;
+const AV1C_MARKER_VERSION = 0x81;      // marker = 1 (bit 7), version = 1 (bits 0..6)
+const AV1C_8BIT_420 = 0x0c;            // high_bitdepth=0, monochrome=0, subsampling_x=1, subsampling_y=1
+const AV1C_MIN_BYTES = 4;
+
+const COMPAT_BRAND: Record<Codec, string> = {
+  h264: 'avc1',
+  h265: 'hvc1',
+  av1: 'av01',
+};
 
 function gcd(a: number, b: number): number {
   let x = Math.abs(Math.round(a));
@@ -40,7 +71,7 @@ function u32(v: number): Uint8Array {
 }
 
 function u64(v: number): Uint8Array {
-  const hi = Math.floor(v / 4294967296);
+  const hi = Math.floor(v / UINT32_MODULO);
   const lo = v >>> 0;
   return concat(u32(hi), u32(lo));
 }
@@ -64,7 +95,7 @@ function concat(...parts: Uint8Array[]): Uint8Array {
 }
 
 function box(type: string, ...body: Uint8Array[]): Uint8Array {
-  let size = 8;
+  let size = BOX_HEADER_BYTES;
   for (const p of body) size += p.length;
   return concat(u32(size), ascii(type), ...body);
 }
@@ -75,12 +106,12 @@ function fullBox(type: string, version: number, flags: number, ...body: Uint8Arr
 }
 
 const IDENTITY_MATRIX = concat(
-  u32(0x00010000), u32(0), u32(0),
-  u32(0), u32(0x00010000), u32(0),
-  u32(0), u32(0), u32(0x40000000),
+  u32(FIXED_16_16_ONE), u32(0), u32(0),
+  u32(0), u32(FIXED_16_16_ONE), u32(0),
+  u32(0), u32(0), u32(FIXED_2_30_ONE),
 );
 
-/** Finds the first AV1 Sequence Header OBU (obu_type = 1) inside a keyframe chunk, or null. */
+/** Finds the first AV1 Sequence Header OBU inside a keyframe chunk, or null. */
 function findAv1SequenceHeaderObu(chunk: Uint8Array): Uint8Array | null {
   let pos = 0;
   while (pos < chunk.length) {
@@ -104,7 +135,7 @@ function findAv1SequenceHeaderObu(chunk: Uint8Array): Uint8Array | null {
       }
     }
     if (pos + size > chunk.length) return null;
-    if (obuType === 1) return chunk.subarray(start, pos + size);
+    if (obuType === OBU_SEQUENCE_HEADER) return chunk.subarray(start, pos + size);
     pos += size;
   }
   return null;
@@ -120,10 +151,10 @@ function buildAv1C(codecString: string, firstKey: Uint8Array | null): Uint8Array
   const tier = levelTier[2] === 'H' ? 1 : 0;
   const seqObu = firstKey ? findAv1SequenceHeaderObu(firstKey) : null;
   const header = Uint8Array.from([
-    0x81, // marker=1, version=1
+    AV1C_MARKER_VERSION,
     ((profile & 7) << 5) | (level & 31),
-    ((tier & 1) << 7) | 0x0c, // 8-bit, 4:2:0 (subsampling_x=1, subsampling_y=1)
-    0x00, // initial_presentation_delay_present=0
+    ((tier & 1) << 7) | AV1C_8BIT_420,
+    0x00, // initial_presentation_delay_present = 0
   ]);
   return seqObu ? concat(header, seqObu) : header;
 }
@@ -138,18 +169,106 @@ function runLengthEncode(values: number[]): { count: number; value: number }[] {
   return runs;
 }
 
+/** Serializes an stts or ctts run-length table box. */
+function buildRunLengthBox(type: 'stts' | 'ctts', values: number[]): Uint8Array {
+  const runs = runLengthEncode(values);
+  const body = new Uint8Array(4 + runs.length * 8);
+  const view = new DataView(body.buffer);
+  view.setUint32(0, runs.length);
+  for (let i = 0; i < runs.length; i++) {
+    view.setUint32(4 + i * 8, runs[i]!.count);
+    view.setUint32(8 + i * 8, runs[i]!.value);
+  }
+  return fullBox(type, 0, 0, body);
+}
+
+function buildCodecConfig(config: MuxConfig, samples: MuxSample[]): { entryType: string; configBox: Uint8Array } {
+  if (config.codec === 'h264') {
+    if (!config.description?.length) throw new Error('Encoder did not provide an H.264 avcC description.');
+    return { entryType: 'avc1', configBox: box('avcC', config.description) };
+  }
+  if (config.codec === 'h265') {
+    if (!config.description?.length) throw new Error('Encoder did not provide an H.265 hvcC description.');
+    return { entryType: 'hvc1', configBox: box('hvcC', config.description) };
+  }
+  const firstKey = samples.find((s) => s.key)?.data ?? samples[0]!.data;
+  const hasDescription = config.description !== null && config.description.length >= AV1C_MIN_BYTES;
+  const av1c = hasDescription ? config.description! : buildAv1C(config.codecString, firstKey);
+  return { entryType: 'av01', configBox: box('av1C', av1c) };
+}
+
+function buildStsd(config: MuxConfig, samples: MuxSample[], sarH: number, sarV: number): Uint8Array {
+  const { entryType, configBox } = buildCodecConfig(config, samples);
+  const { colour } = config;
+  const pasp = box('pasp', u32(sarH), u32(sarV));
+  const fullRangeByte = colour.range === H273_FULL_RANGE ? COLR_FULL_RANGE_FLAG : 0x00;
+  const colr = box(
+    'colr',
+    ascii('nclx'),
+    u16(colour.primaries ?? H273_UNSPECIFIED),
+    u16(colour.transfer ?? H273_UNSPECIFIED),
+    u16(colour.matrix ?? H273_UNSPECIFIED),
+    Uint8Array.from([fullRangeByte]),
+  );
+
+  const visualEntry = box(
+    entryType,
+    new Uint8Array(6),  // reserved
+    u16(1),             // data_reference_index
+    new Uint8Array(16), // pre_defined + reserved
+    u16(config.width),
+    u16(config.height),
+    u32(DPI_72_FIXED),  // horizresolution
+    u32(DPI_72_FIXED),  // vertresolution
+    u32(0),             // reserved
+    u16(1),             // frame_count
+    new Uint8Array(32), // compressorname
+    u16(COLOR_DEPTH_24),
+    u16(0xffff),        // pre_defined = -1
+    configBox,
+    pasp,
+    colr,
+  );
+  return fullBox('stsd', 0, 0, u32(1), visualEntry);
+}
+
+function buildStss(samples: MuxSample[]): Uint8Array {
+  const keys: number[] = [];
+  for (let i = 0; i < samples.length; i++) {
+    if (samples[i]!.key) keys.push(i + 1);
+  }
+  const body = new Uint8Array(4 + keys.length * 4);
+  const view = new DataView(body.buffer);
+  view.setUint32(0, keys.length);
+  for (let i = 0; i < keys.length; i++) view.setUint32(4 + i * 4, keys[i]!);
+  return fullBox('stss', 0, 0, body);
+}
+
+function buildStsz(samples: MuxSample[]): { box: Uint8Array; mdatDataSize: number } {
+  const body = new Uint8Array(8 + samples.length * 4);
+  const view = new DataView(body.buffer);
+  view.setUint32(0, 0); // variable sample sizes
+  view.setUint32(4, samples.length);
+  let mdatDataSize = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const len = samples[i]!.data.length;
+    view.setUint32(8 + i * 4, len);
+    mdatDataSize += len;
+  }
+  return { box: fullBox('stsz', 0, 0, body), mdatDataSize };
+}
+
 /** Muxes encoded WebCodecs samples into a faststart MP4 Blob (moov before mdat). */
 export function muxMp4(config: MuxConfig, samples: MuxSample[]): Blob {
   if (!samples.length) throw new Error('Cannot mux an empty video.');
 
-  const { codec, codecString, width, height, timescale, colour } = config;
+  const { codec, width, height, timescale } = config;
   const g = gcd(config.sar[0], config.sar[1]);
   const sarH = Math.max(1, Math.round(config.sar[0] / g));
   const sarV = Math.max(1, Math.round(config.sar[1] / g));
 
   // Derive monotonic decode timestamps (DTS) and optional composition offsets (CTTS) for B-frames.
-  const sortedPts = samples.map((s) => s.pts).sort((a, b) => a - b);
-  const dts = sortedPts;
+  const dts = samples.map((s) => s.pts).sort((a, b) => a - b);
   let minOffset = 0;
   let reordered = false;
   const rawOffsets = new Array<number>(samples.length);
@@ -167,112 +286,31 @@ export function muxMp4(config: MuxConfig, samples: MuxSample[]): Blob {
   }
   deltas[samples.length - 1] = Math.max(1, samples[samples.length - 1]!.duration);
   const totalDuration = deltas.reduce((sum, d) => sum + d, 0);
-  const wideDuration = totalDuration > 0xffffffff;
+  const wideDuration = totalDuration > UINT32_MAX;
+  const version = wideDuration ? 1 : 0;
+  const uTime = (v: number) => (wideDuration ? u64(v) : u32(v));
 
-  // ftyp
-  const compatBrand = codec === 'h265' ? 'hvc1' : codec === 'av1' ? 'av01' : 'avc1';
-  const ftyp = box('ftyp', ascii('isom'), u32(0x00000200), ascii('isom'), ascii('iso2'), ascii(compatBrand), ascii('mp41'));
-
-  // Codec configuration box
-  let configBox: Uint8Array;
-  let sampleEntryType: string;
-  if (codec === 'h264') {
-    if (!config.description?.length) throw new Error('Encoder did not provide an H.264 avcC description.');
-    sampleEntryType = 'avc1';
-    configBox = box('avcC', config.description);
-  } else if (codec === 'h265') {
-    if (!config.description?.length) throw new Error('Encoder did not provide an H.265 hvcC description.');
-    sampleEntryType = 'hvc1';
-    configBox = box('hvcC', config.description);
-  } else {
-    sampleEntryType = 'av01';
-    const firstKey = samples.find((s) => s.key)?.data ?? samples[0]!.data;
-    const av1c = config.description && config.description.length >= 4 ? config.description : buildAv1C(codecString, firstKey);
-    configBox = box('av1C', av1c);
-  }
-
-  const pasp = box('pasp', u32(sarH), u32(sarV));
-  const colr = box(
-    'colr',
-    ascii('nclx'),
-    u16(colour.primaries ?? 2),
-    u16(colour.transfer ?? 2),
-    u16(colour.matrix ?? 2),
-    Uint8Array.from([colour.range === 2 ? 0x80 : 0x00]),
+  const ftyp = box(
+    'ftyp',
+    ascii('isom'),
+    u32(FTYP_MINOR_VERSION),
+    ascii('isom'),
+    ascii('iso2'),
+    ascii(COMPAT_BRAND[codec]),
+    ascii('mp41'),
   );
 
-  const visualEntry = box(
-    sampleEntryType,
-    new Uint8Array(6), // reserved
-    u16(1), // data_reference_index
-    new Uint8Array(16), // pre_defined + reserved
-    u16(width),
-    u16(height),
-    u32(0x00480000), // horizresolution 72 dpi
-    u32(0x00480000), // vertresolution 72 dpi
-    u32(0), // reserved
-    u16(1), // frame_count
-    new Uint8Array(32), // compressorname
-    u16(0x0018), // depth = 24
-    u16(0xffff), // pre_defined = -1
-    configBox,
-    pasp,
-    colr,
-  );
-  const stsd = fullBox('stsd', 0, 0, u32(1), visualEntry);
-
-  // stts
-  const sttsRuns = runLengthEncode(deltas);
-  const sttsBody = new Uint8Array(4 + sttsRuns.length * 8);
-  const sttsView = new DataView(sttsBody.buffer);
-  sttsView.setUint32(0, sttsRuns.length);
-  for (let i = 0; i < sttsRuns.length; i++) {
-    sttsView.setUint32(4 + i * 8, sttsRuns[i]!.count);
-    sttsView.setUint32(8 + i * 8, sttsRuns[i]!.value);
-  }
-  const stts = fullBox('stts', 0, 0, sttsBody);
-
-  // ctts (only when B-frames reorder presentation timestamps)
-  let ctts: Uint8Array | null = null;
-  if (reordered) {
-    const cttsRuns = runLengthEncode(rawOffsets.map((o) => o + shift));
-    const cttsBody = new Uint8Array(4 + cttsRuns.length * 8);
-    const cttsView = new DataView(cttsBody.buffer);
-    cttsView.setUint32(0, cttsRuns.length);
-    for (let i = 0; i < cttsRuns.length; i++) {
-      cttsView.setUint32(4 + i * 8, cttsRuns[i]!.count);
-      cttsView.setUint32(8 + i * 8, cttsRuns[i]!.value);
-    }
-    ctts = fullBox('ctts', 0, 0, cttsBody);
-  }
-
-  // stss (keyframes, 1-based)
-  const keys: number[] = [];
-  for (let i = 0; i < samples.length; i++) if (samples[i]!.key) keys.push(i + 1);
-  const stssBody = new Uint8Array(4 + keys.length * 4);
-  const stssView = new DataView(stssBody.buffer);
-  stssView.setUint32(0, keys.length);
-  for (let i = 0; i < keys.length; i++) stssView.setUint32(4 + i * 4, keys[i]!);
-  const stss = fullBox('stss', 0, 0, stssBody);
-
-  // stsc: single contiguous chunk holding all samples inside mdat
+  const stsd = buildStsd(config, samples, sarH, sarV);
+  const stts = buildRunLengthBox('stts', deltas);
+  const ctts = reordered ? buildRunLengthBox('ctts', rawOffsets.map((o) => o + shift)) : null;
+  const stss = buildStss(samples);
   const stsc = fullBox('stsc', 0, 0, u32(1), u32(1), u32(samples.length), u32(1));
+  const { box: stsz, mdatDataSize } = buildStsz(samples);
 
-  // stsz
-  const stszBody = new Uint8Array(8 + samples.length * 4);
-  const stszView = new DataView(stszBody.buffer);
-  stszView.setUint32(0, 0); // variable sample sizes
-  stszView.setUint32(4, samples.length);
-  let mdatDataSize = 0;
-  for (let i = 0; i < samples.length; i++) {
-    const len = samples[i]!.data.length;
-    stszView.setUint32(8 + i * 4, len);
-    mdatDataSize += len;
-  }
-  const stsz = fullBox('stsz', 0, 0, stszBody);
-
-  const mdatExtended = mdatDataSize + 8 > 0xffffffff;
-  const mdatHeader = mdatExtended ? concat(u32(1), ascii('mdat'), u64(mdatDataSize + 16)) : concat(u32(mdatDataSize + 8), ascii('mdat'));
+  const mdatHeader =
+    mdatDataSize + BOX_HEADER_BYTES > UINT32_MAX
+      ? concat(u32(1), ascii('mdat'), u64(mdatDataSize + BOX_EXTENDED_HEADER_BYTES))
+      : concat(u32(mdatDataSize + BOX_HEADER_BYTES), ascii('mdat'));
 
   const buildMoov = (mdatOffset: number): Uint8Array => {
     const stco = fullBox('stco', 0, 0, u32(1), u32(mdatOffset));
@@ -281,34 +319,35 @@ export function muxMp4(config: MuxConfig, samples: MuxSample[]): Blob {
 
     const vmhd = fullBox('vmhd', 0, 1, new Uint8Array(8));
     const dref = fullBox('dref', 0, 0, u32(1), fullBox('url ', 0, 1));
-    const dinf = box('dinf', dref);
-    const minf = box('minf', vmhd, dinf, stbl);
+    const minf = box('minf', vmhd, box('dinf', dref), stbl);
 
-    const mdhd = wideDuration
-      ? fullBox('mdhd', 1, 0, u64(0), u64(0), u32(timescale), u64(totalDuration), u16(0x55c4), u16(0))
-      : fullBox('mdhd', 0, 0, u32(0), u32(0), u32(timescale), u32(totalDuration), u16(0x55c4), u16(0));
+    const mdhd = fullBox('mdhd', version, 0, uTime(0), uTime(0), u32(timescale), uTime(totalDuration), u16(LANGUAGE_UND), u16(0));
     const hdlr = fullBox('hdlr', 0, 0, u32(0), ascii('vide'), new Uint8Array(12), ascii('VideoHandler\0'));
     const mdia = box('mdia', mdhd, hdlr, minf);
 
-    const displayWidth = Math.round(((width * sarH) / sarV) * 65536) >>> 0;
+    const displayWidth = Math.round(((width * sarH) / sarV) * FIXED_16_16_ONE) >>> 0;
     const displayHeight = (height << 16) >>> 0;
-    const tkhd = wideDuration
-      ? fullBox('tkhd', 1, 3, u64(0), u64(0), u32(1), u32(0), u64(totalDuration), new Uint8Array(8), u16(0), u16(0), u16(0), u16(0), IDENTITY_MATRIX, u32(displayWidth), u32(displayHeight))
-      : fullBox('tkhd', 0, 3, u32(0), u32(0), u32(1), u32(0), u32(totalDuration), new Uint8Array(8), u16(0), u16(0), u16(0), u16(0), IDENTITY_MATRIX, u32(displayWidth), u32(displayHeight));
+    const tkhd = fullBox(
+      'tkhd', version, TKHD_ENABLED_IN_MOVIE,
+      uTime(0), uTime(0), u32(1), u32(0), uTime(totalDuration),
+      new Uint8Array(8), u16(0), u16(0), u16(0), u16(0),
+      IDENTITY_MATRIX, u32(displayWidth), u32(displayHeight),
+    );
 
-    const edts = shift > 0
-      ? box(
-          'edts',
-          wideDuration
-            ? fullBox('elst', 1, 0, u32(1), u64(totalDuration), u64(shift), u16(1), u16(0))
-            : fullBox('elst', 0, 0, u32(1), u32(totalDuration), u32(shift), u16(1), u16(0)),
-        )
-      : null;
-    const trak = edts ? box('trak', tkhd, edts, mdia) : box('trak', tkhd, mdia);
+    let trak: Uint8Array;
+    if (shift > 0) {
+      const elst = fullBox('elst', version, 0, u32(1), uTime(totalDuration), uTime(shift), u16(1), u16(0));
+      trak = box('trak', tkhd, box('edts', elst), mdia);
+    } else {
+      trak = box('trak', tkhd, mdia);
+    }
 
-    const mvhd = wideDuration
-      ? fullBox('mvhd', 1, 0, u64(0), u64(0), u32(timescale), u64(totalDuration), u32(0x00010000), u16(0x0100), new Uint8Array(10), IDENTITY_MATRIX, new Uint8Array(24), u32(2))
-      : fullBox('mvhd', 0, 0, u32(0), u32(0), u32(timescale), u32(totalDuration), u32(0x00010000), u16(0x0100), new Uint8Array(10), IDENTITY_MATRIX, new Uint8Array(24), u32(2));
+    const mvhd = fullBox(
+      'mvhd', version, 0,
+      uTime(0), uTime(0), u32(timescale), uTime(totalDuration),
+      u32(FIXED_16_16_ONE), u16(FIXED_8_8_ONE), new Uint8Array(10),
+      IDENTITY_MATRIX, new Uint8Array(24), u32(2),
+    );
 
     return box('moov', mvhd, trak);
   };

@@ -28,7 +28,10 @@ interface Box {
   end: number;
 }
 
-const MAX_MOOV = 512 << 20;
+const MAX_MOOV = 512 << 20;            // 512 MiB cap on moov index size
+const VISUAL_ENTRY_FIXED_BYTES = 78;   // ISO/IEC 14496-12 VisualSampleEntry fixed fields before child boxes
+const VISUAL_WIDTH_OFFSET = 24;
+const VISUAL_HEIGHT_OFFSET = 26;
 
 function fourcc(b: Uint8Array, at: number): string {
   return String.fromCharCode(b[at]!, b[at + 1]!, b[at + 2]!, b[at + 3]!);
@@ -124,16 +127,18 @@ function readTrack(b: Uint8Array, mdhd: Box, stbl: Box, fileSize: number): Video
   if (!stsd || !stts || !stsz || !stsc || !stco) throw damaged();
   const wide = stco.type === 'co64';
 
-  // Sample description: one visual sample entry, its boxes behind 78 bytes of fixed fields.
-  if (u32(b, stsd.start + 4) !== 1) throw new RecordingError("This file switches video formats mid-stream, which Visor recordings don't do.");
+  // Sample description: one visual sample entry, its child boxes follow the 78 fixed bytes.
+  if (u32(b, stsd.start + 4) !== 1) {
+    throw new RecordingError("This file switches video formats mid-stream, which Visor recordings don't do.");
+  }
   const entry = boxes(b, stsd.start + 8, stsd.end)[0];
-  if (!entry || entry.end - entry.start < 78) throw damaged();
+  if (!entry || entry.end - entry.start < VISUAL_ENTRY_FIXED_BYTES) throw damaged();
   const codec = fourcc(b, entry.start - 4);
-  const width = (b[entry.start + 24]! << 8) | b[entry.start + 25]!;
-  const height = (b[entry.start + 26]! << 8) | b[entry.start + 27]!;
+  const width = (b[entry.start + VISUAL_WIDTH_OFFSET]! << 8) | b[entry.start + VISUAL_WIDTH_OFFSET + 1]!;
+  const height = (b[entry.start + VISUAL_HEIGHT_OFFSET]! << 8) | b[entry.start + VISUAL_HEIGHT_OFFSET + 1]!;
   let hvcC: Uint8Array | null = null;
   let pasp: [number, number] | null = null;
-  for (const x of boxes(b, entry.start + 78, entry.end)) {
+  for (const x of boxes(b, entry.start + VISUAL_ENTRY_FIXED_BYTES, entry.end)) {
     if (x.type === 'hvcC') hvcC = b.slice(x.start, x.end);
     if (x.type === 'pasp' && x.end - x.start >= 8) pasp = [u32(b, x.start), u32(b, x.start + 4)];
   }
@@ -148,7 +153,10 @@ function readTrack(b: Uint8Array, mdhd: Box, stbl: Box, fileSize: number): Video
   // Offsets: chunks from stco, samples per chunk from stsc.
   const chunkCount = u32(b, stco.start + 4);
   const runs = u32(b, stsc.start + 4);
-  if (stco.start + 8 + (wide ? 8 : 4) * chunkCount > stco.end || stsc.start + 8 + 12 * runs > stsc.end) throw damaged();
+  const chunkEntryBytes = wide ? 8 : 4;
+  const stcoPastEnd = stco.start + 8 + chunkEntryBytes * chunkCount > stco.end;
+  const stscPastEnd = stsc.start + 8 + 12 * runs > stsc.end;
+  if (stcoPastEnd || stscPastEnd) throw damaged();
   const offsets = new Float64Array(sampleCount);
   let sample = 0;
   for (let r = 0; r < runs && sample < sampleCount; r++) {
@@ -157,7 +165,8 @@ function readTrack(b: Uint8Array, mdhd: Box, stbl: Box, fileSize: number): Video
     const next = r + 1 < runs ? u32(b, stsc.start + 8 + 12 * (r + 1)) : chunkCount + 1;
     if (first < 1 || next < first || !perChunk) throw damaged();
     for (let c = first; c < next && c <= chunkCount && sample < sampleCount; c++) {
-      let at = wide ? u64(b, stco.start + 8 + 8 * (c - 1)) : u32(b, stco.start + 8 + 4 * (c - 1));
+      const chunkPos = stco.start + 8 + chunkEntryBytes * (c - 1);
+      let at = wide ? u64(b, chunkPos) : u32(b, chunkPos);
       for (let k = 0; k < perChunk && sample < sampleCount; k++) {
         offsets[sample] = at;
         at += sizes[sample]!;

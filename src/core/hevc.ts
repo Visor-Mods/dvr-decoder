@@ -9,13 +9,18 @@ export interface HvcConfig {
   sps: Uint8Array | null;
 }
 
+// ISO/IEC 14496-15 HEVCDecoderConfigurationRecord & ITU-T H.265 constants.
+const HVCC_HEADER_BYTES = 23;
+const NAL_SPS = 33;
+const SAR_EXTENDED = 255;
+
 export function parseHvcC(data: Uint8Array): HvcConfig {
   const damaged = new RecordingError("This file's video header looks corrupted.");
-  if (data.length < 23) throw damaged;
+  if (data.length < HVCC_HEADER_BYTES) throw damaged;
   const lengthSize = (data[21]! & 3) + 1;
   const parameterSets: Uint8Array[] = [];
   let sps: Uint8Array | null = null;
-  let pos = 23;
+  let pos = HVCC_HEADER_BYTES;
   for (let a = 0; a < data[22]!; a++) {
     if (pos + 3 > data.length) throw damaged;
     const type = data[pos]! & 63;
@@ -28,7 +33,7 @@ export function parseHvcC(data: Uint8Array): HvcConfig {
       if (pos + length > data.length) throw damaged;
       const nal = data.subarray(pos, pos + length);
       parameterSets.push(nal);
-      if (type === 33 && !sps) sps = nal;
+      if (type === NAL_SPS && !sps) sps = nal;
       pos += length;
     }
   }
@@ -76,7 +81,7 @@ export function annexB(config: HvcConfig, samples: Uint8Array[]): Uint8Array {
 }
 
 /** Colour tags and pixel shape as the stream declares them. A number is the code of ITU-T H.273; 2 means unspecified. */
-export interface Vui {
+interface Vui {
   sar: [number, number] | null;
   fullRange: boolean | null;
   primaries: number | null;
@@ -229,7 +234,7 @@ export function parseSpsVui(sps: Uint8Array): Vui | null {
     const vui: Vui = { sar: null, fullRange: null, primaries: null, transfer: null, matrix: null };
     if (r.u(1)) {                                // aspect_ratio_info_present_flag
       const idc = r.u(8);
-      if (idc === 255) vui.sar = [r.u(16), r.u(16)];
+      if (idc === SAR_EXTENDED) vui.sar = [r.u(16), r.u(16)];
       else if (idc >= 1 && idc <= SAR_TABLE.length) vui.sar = SAR_TABLE[idc - 1]!;
     }
     if (r.u(1)) r.skip(1);                       // overscan

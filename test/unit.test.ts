@@ -232,8 +232,12 @@ test('the encoder is told a quality, a bitrate, or one of the two runs for a siz
   assert.deepEqual([after(second, '-pass'), after(second, '-passlogfile')], ['2', '/pass']);
   assert.ok(!second.includes('-crf'));
   assert.deepEqual(second.slice(-3), ['-movflags', '+faststart', '/out.mp4']);
-  // Apart from those, the runs encode the same thing.
-  const common = (args: string[]) => args.filter((a, i) => !['-crf', '-b:v', '-pass', '-passlogfile'].includes(a) && !['-crf', '-b:v', '-pass', '-passlogfile'].includes(args[i - 1]!)).slice(0, -3);
+  // Apart from rate-control and pass flags, all runs encode the same stream.
+  const rateFlags = new Set(['-crf', '-b:v', '-pass', '-passlogfile']);
+  const common = (args: string[]) =>
+    args
+      .filter((arg, i) => !rateFlags.has(arg) && !rateFlags.has(args[i - 1] ?? ''))
+      .slice(0, -3);
   assert.deepEqual(common(first), common(quality));
   assert.deepEqual(common(second), common(quality));
 });

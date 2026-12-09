@@ -11,6 +11,13 @@ import { RecordingError } from './source.ts';
  */
 export type Mode = 'deint' | 'interlaced' | 'weave';
 
+// Sampling window for unmarked field-order detection: skip noisy analog overscan borders and subsample for speed.
+const DEFAULT_PARITY_PAIRS = 160;
+const VERTICAL_OVERSCAN_ROWS = 8;
+const PARITY_ROW_STRIDE = 3;
+const HORIZONTAL_MARGIN_SHIFT = 3; // skip 1/8th of width on each side
+const PARITY_COL_STRIDE = 9;
+
 export interface PictureStore {
   /** Field picture `index` of the recording. The result is valid until the next call. */
   picture(index: number): Uint8Array;
@@ -32,22 +39,32 @@ export class BatchedPictures implements PictureStore {
   }
 
   picture(index: number): Uint8Array {
-    let b = this.held;
-    if (b < 0 || index < this.batches[b]!.first || index >= this.batches[b]!.first + this.batches[b]!.count) {
-      b = b >= 0 && b + 1 < this.batches.length && index === this.batches[b + 1]!.first ? b + 1 : this.find(index);
-      const batch = this.batches[b]!;
+    if (!this.inHeldBatch(index)) {
+      const batchIndex = this.batchFor(index);
+      const batch = this.batches[batchIndex]!;
       const data = this.decode(batch);
       if (data.length !== batch.count * this.size) {
-        throw new RecordingError(`Decoded ${Math.floor(data.length / this.size)} frames, but the file header lists ${batch.count}.`);
+        const got = Math.floor(data.length / this.size);
+        throw new RecordingError(`Decoded ${got} frames, but the file header lists ${batch.count}.`);
       }
       this.data = data;
-      this.held = b;
+      this.held = batchIndex;
     }
-    const at = (index - this.batches[b]!.first) * this.size;
-    return this.data.subarray(at, at + this.size);
+    const offset = (index - this.batches[this.held]!.first) * this.size;
+    return this.data.subarray(offset, offset + this.size);
   }
 
-  private find(index: number): number {
+  private inHeldBatch(index: number): boolean {
+    if (this.held < 0) return false;
+    const batch = this.batches[this.held]!;
+    return index >= batch.first && index < batch.first + batch.count;
+  }
+
+  private batchFor(index: number): number {
+    const next = this.held + 1;
+    if (this.held >= 0 && next < this.batches.length && index === this.batches[next]!.first) {
+      return next;
+    }
     let lo = 0;
     let hi = this.batches.length - 1;
     while (lo < hi) {
@@ -91,30 +108,33 @@ export class FrameSource {
     const { fields } = this;
     const slot = this.slots[this.at++]!;
     const current = this.fieldOf(slot);
+
     if (this.mode === 'weave') {
-      // The field of the period before goes on the other lines; the first period has none and gets its own, moved.
+      // Pair each field with the previous period; synthesize a shifted partner for the very first field.
       let other = this.held;
       if (!this.hasHeld) {
-        fields.shift(current, other_(slot.parity), this.partner);
+        fields.shift(current, flipParity(slot.parity), this.partner);
         other = this.partner;
       }
       if (slot.parity === UPPER) fields.weave(current, other, out);
       else fields.weave(other, current, out);
       this.held.set(current);
       this.hasHeld = true;
-    } else {
-      // Two periods make a frame; an odd one at the end is paired with itself, moved.
-      this.held.set(current);
-      let second: Uint8Array;
-      if (this.at < this.slots.length) {
-        second = this.fieldOf(this.slots[this.at++]!);
-      } else {
-        fields.shift(this.held, other_(slot.parity), this.partner);
-        second = this.partner;
-      }
-      if (slot.parity === UPPER) fields.weave(this.held, second, out);
-      else fields.weave(second, this.held, out);
+      this.given++;
+      return true;
     }
+
+    // Two periods make a frame; an odd trailing field is paired with a shifted copy of itself.
+    this.held.set(current);
+    let second: Uint8Array;
+    if (this.at < this.slots.length) {
+      second = this.fieldOf(this.slots[this.at++]!);
+    } else {
+      fields.shift(this.held, flipParity(slot.parity), this.partner);
+      second = this.partner;
+    }
+    if (slot.parity === UPPER) fields.weave(this.held, second, out);
+    else fields.weave(second, this.held, out);
     this.given++;
     return true;
   }
@@ -130,35 +150,43 @@ export class FrameSource {
   }
 }
 
-function other_(parity: Parity): Parity {
+function flipParity(parity: Parity): Parity {
   return parity === UPPER ? LOWER : UPPER;
 }
 
 /**
- * For a file without marks: is its first picture the upper field? Weaves pairs of pictures both ways round and
- * takes the smoother. Returns the parity, the votes (above zero: upper) and the number of pairs looked at.
+ * For a file without marks: estimates whether its first picture is the upper field by weaving adjacent
+ * pairs both ways and voting for whichever produces smoother vertical transitions.
  */
-export function guessFirstParity(fields: Fields, store: PictureStore, pictures: number, pairs = 160): { parity: Parity; votes: number; pairs: number } {
+export function guessFirstParity(
+  fields: Fields,
+  store: PictureStore,
+  pictures: number,
+  pairs = DEFAULT_PARITY_PAIRS,
+): { parity: Parity; votes: number; pairs: number } {
   const { w, h } = fields;
   const luma = w * h;
   const prev = new Uint8Array(luma);
   const count = Math.min(pictures, pairs + 1);
+  const marginX = w >> HORIZONTAL_MARGIN_SHIFT;
   let votes = 0;
+
   for (let index = 0; index < count; index++) {
     const cur = store.picture(index);
     if (index > 0) {
-      let a = 0;                                     // the earlier picture on the even lines
-      let b = 0;                                     // the earlier picture on the odd lines
-      for (let r = 8; r < h - 8; r += 3) {
+      let prevEvenDiff = 0;
+      let prevOddDiff = 0;
+      for (let r = VERTICAL_OVERSCAN_ROWS; r < h - VERTICAL_OVERSCAN_ROWS; r += PARITY_ROW_STRIDE) {
         const r0 = r * w;
         const r1 = (r + 1) * w;
-        for (let x = w >> 3; x < w - (w >> 3); x += 9) {
-          a += Math.abs(prev[r0 + x]! - cur[r0 + x]!) + Math.abs(cur[r0 + x]! - prev[r1 + x]!);
-          b += Math.abs(cur[r0 + x]! - prev[r0 + x]!) + Math.abs(prev[r0 + x]! - cur[r1 + x]!);
+        for (let x = marginX; x < w - marginX; x += PARITY_COL_STRIDE) {
+          prevEvenDiff += Math.abs(prev[r0 + x]! - cur[r0 + x]!) + Math.abs(cur[r0 + x]! - prev[r1 + x]!);
+          prevOddDiff += Math.abs(cur[r0 + x]! - prev[r0 + x]!) + Math.abs(prev[r0 + x]! - cur[r1 + x]!);
         }
       }
-      const firstUpper = a < b === ((index - 1) % 2 === 0);
-      votes += firstUpper ? 1 : -1;
+      const prevIsUpper = prevEvenDiff < prevOddDiff;
+      const firstIsUpper = prevIsUpper === ((index - 1) % 2 === 0);
+      votes += firstIsUpper ? 1 : -1;
     }
     prev.set(cur.subarray(0, luma));
   }
