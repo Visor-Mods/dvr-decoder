@@ -10,11 +10,10 @@ import type { CoreUrls, JobMessage, JobRequest, Run } from '../worker/protocol.t
 
 type State = 'waiting' | 'reading' | 'loading' | 'converting' | 'done' | 'failed';
 
+const DEFAULT_PRESET = 'medium';
 const DEFAULT_CRF = 16;
 const MIN_CRF = 0;
 const MAX_CRF = 35;
-const MIN_BITRATE_MBPS = 0.02;
-const MAX_BITRATE_MBPS = 200;
 const KBPS_PER_MBPS = 1000;
 // Beyond ~16 threads on 640x480, x264 gains little while each extra thread spawns a Wasm worker.
 const MAX_THREADS = 16;
@@ -24,7 +23,6 @@ const ETA_MIN_PROGRESS = 0.02;
 const SAVE_ALL_STAGGER_MS = 300;     // space out downloads so browsers prompt once for multiple files
 
 interface EncodeConfig {
-  preset: string;
   crf: number;
   bitrate: number | null;
   maxBytes: number | null;
@@ -67,10 +65,9 @@ const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as 
 const drop = $<HTMLElement>('drop');
 const choose = $<HTMLButtonElement>('choose');
 const picker = $<HTMLInputElement>('files');
-const presetSelect = $<HTMLSelectElement>('preset');
-const crfInput = $<HTMLInputElement>('crf');
-const bitrateInput = $<HTMLInputElement>('bitrate');
-const limitInput = $<HTMLInputElement>('limit');
+const crfSelect = $<HTMLSelectElement>('crf');
+const bitrateSelect = $<HTMLSelectElement>('bitrate');
+const limitSelect = $<HTMLSelectElement>('limit');
 const list = $<HTMLUListElement>('jobs');
 const results = $<HTMLElement>('results');
 const saveAll = $<HTMLButtonElement>('save-all');
@@ -104,9 +101,9 @@ function formatMegabits(kbps: number): string {
   return `${mbps} Mbps`;
 }
 
-/** Positive numeric value of an optional field, or null when empty or non-positive. */
-function positive(input: HTMLInputElement): number | null {
-  const value = Number(input.value.trim().replace(',', '.'));
+/** Positive numeric value of an optional dropdown, or null when unset. */
+function positive(select: HTMLSelectElement): number | null {
+  const value = Number(select.value);
   return Number.isFinite(value) && value > 0 ? value : null;
 }
 
@@ -156,30 +153,23 @@ function add(files: Iterable<File>): void {
 }
 
 function currentConfig(): EncodeConfig {
-  const preset = presetSelect.value || 'medium';
-  const rawCrfText = crfInput.value.trim();
-  const rawCrf = Number(rawCrfText);
+  const rawCrf = Number(crfSelect.value);
   const crf =
-    rawCrfText !== '' && Number.isFinite(rawCrf)
+    crfSelect.value !== '' && Number.isFinite(rawCrf)
       ? Math.max(MIN_CRF, Math.min(MAX_CRF, Math.round(rawCrf)))
       : DEFAULT_CRF;
 
-  const customMbps = positive(bitrateInput);
-  let bitrate: number | null = null;
-  if (customMbps !== null) {
-    const clampedMbps = Math.max(MIN_BITRATE_MBPS, Math.min(MAX_BITRATE_MBPS, customMbps));
-    bitrate = Math.round(clampedMbps * KBPS_PER_MBPS);
-  }
+  const customMbps = positive(bitrateSelect);
+  const bitrate = customMbps === null ? null : Math.round(customMbps * KBPS_PER_MBPS);
 
-  const limitMb = positive(limitInput);
+  const limitMb = positive(limitSelect);
   const maxBytes = limitMb === null ? null : Math.round(limitMb * BYTES_PER_MB);
-  return { preset, crf, bitrate, maxBytes };
+  return { crf, bitrate, maxBytes };
 }
 
 function settingsChanged(job: Job): boolean {
   if (!job.config || job.state === 'waiting') return false;
   const cur = currentConfig();
-  if (cur.preset !== job.config.preset) return true;
   if (cur.bitrate !== job.config.bitrate) return true;
   if (cur.maxBytes !== job.config.maxBytes) return true;
   return cur.bitrate === null && cur.crf !== job.config.crf;
@@ -321,7 +311,7 @@ function start(job: Job): void {
     crf: cfg.crf,
     bitrate: cfg.bitrate,
     maxBytes: cfg.maxBytes,
-    preset: cfg.preset,
+    preset: DEFAULT_PRESET,
     threads,
     cores,
   };
@@ -483,15 +473,14 @@ picker.addEventListener('change', () => {
 });
 $<HTMLFormElement>('settings').addEventListener('submit', (event) => event.preventDefault());
 
-// A custom bitrate overrides Quality (CRF).
+// A custom bitrate overrides Quality.
 const onSettingsChange = () => {
-  crfInput.disabled = positive(bitrateInput) !== null;
+  crfSelect.disabled = positive(bitrateSelect) !== null;
   refreshDirtyActions();
 };
-presetSelect.addEventListener('change', onSettingsChange);
-crfInput.addEventListener('input', onSettingsChange);
-bitrateInput.addEventListener('input', onSettingsChange);
-limitInput.addEventListener('input', onSettingsChange);
+crfSelect.addEventListener('change', onSettingsChange);
+bitrateSelect.addEventListener('change', onSettingsChange);
+limitSelect.addEventListener('change', onSettingsChange);
 onSettingsChange();
 
 window.addEventListener('beforeunload', (event) => {
