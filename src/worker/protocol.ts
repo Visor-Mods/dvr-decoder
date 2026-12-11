@@ -1,5 +1,8 @@
 /** Messages exchanged between the page and a conversion worker. One worker converts one recording. */
 
+/** Folder in the origin-private file system that converted videos are written to (see src/ui/outputs.ts). */
+export const OUTPUT_FOLDER = 'visor-dvr-decoder';
+
 /** Absolute URLs for the single-threaded and multi-threaded ffmpeg.wasm cores. */
 export interface CoreUrls {
   single: { js: string; wasm: string };
@@ -19,6 +22,11 @@ export interface JobRequest {
   /** Encoder threads to use when cross-origin isolated. */
   threads: number;
   cores: CoreUrls;
+  /**
+   * Name the page has claimed in OUTPUT_FOLDER: the video is written to the file `${output}.mp4` there. Null, or a
+   * browser that can't write there, keeps the video in memory, which limits how large it can get.
+   */
+  output: string | null;
 }
 
 /**
