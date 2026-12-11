@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Make a full-height video from an analog DVR recording. Host tool; nothing here talks to a device.
 
-  python3 dvr_deinterlace.py IN.MP4 OUT.mp4 [--mode deint|mcdeint|interlaced|weave] [--codec h264|hevc] [--crf N]
+  python3 dvr_deinterlace.py IN.MP4 OUT.mp4 [--mode deint|mcdeint|interlaced|weave] [--codec h264|hevc] [--crf N] [--noprogress]
   python3 dvr_deinterlace.py IN.MP4 --marks      list what the file says about its pictures, convert nothing
   python3 dvr_deinterlace.py --selftest
 
@@ -517,7 +517,21 @@ def convert(args):
     picture = None
     held = None  # previous period's field (weave), or first field of an open pair
     written = 0
+    progress_enabled = not args.noprogress and sys.stderr.isatty()
+    last_progress = -1
 
+    def show_progress(done):
+        nonlocal last_progress
+        percent = done * 100 / len(slots)
+        filled = done * 40 // len(slots)
+        bar = "\u2588" * filled + " " * (40 - filled)
+        print(
+            f"\rProgress: [{bar}] {percent:3.1f}%",
+            end="",
+            file=sys.stderr,
+            flush=True,
+        )
+    
     def field_of(index, parity, make):
         nonlocal at, picture
         while at < index:
@@ -531,7 +545,9 @@ def convert(args):
             return fields.shift(picture, parity)
         return picture
 
-    for index, parity, make in slots:
+    if progress_enabled:
+        show_progress(0)
+    for slot_index, (index, parity, make) in enumerate(slots):
         cur = field_of(index, parity, make)
         if args.mode == "weave":
             other = held if held is not None else fields.shift(cur, parity ^ 1)
@@ -547,6 +563,11 @@ def convert(args):
             enc.stdin.write(frame)
             held = None
             written += 1
+        if progress_enabled:
+            show_progress(slot_index + 1)
+
+    if progress_enabled:
+        print(file=sys.stderr)
 
     if args.mode != "weave" and held is not None:
         # Odd number of periods: pair the final field with a shifted copy of itself.
@@ -720,6 +741,7 @@ def main():
     ap.add_argument("--codec", choices=("h264", "hevc"), default="h264")
     ap.add_argument("--crf", type=int, default=16)
     ap.add_argument("--marks", action="store_true", help="only report what the file says about its pictures")
+    ap.add_argument("--noprogress", action="store_true", help="do not show the conversion progress bar")
     args = ap.parse_args()
     if not args.marks and not args.output:
         ap.error("OUT.mp4 is missing")
