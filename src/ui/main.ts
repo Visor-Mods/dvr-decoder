@@ -7,6 +7,7 @@ import threadedWasm from '@ffmpeg/core-mt/wasm?url';
 import threadedWorker from '@ffmpeg/core-mt/worker?url';
 import { BYTES_PER_MB, formatClock, formatMegabytes } from '../core/format.ts';
 import type { CoreUrls, JobMessage, JobRequest, Run } from '../worker/protocol.ts';
+import { type Claim, claim, sweep } from './outputs.ts';
 
 type State = 'waiting' | 'reading' | 'loading' | 'converting' | 'done' | 'failed';
 
@@ -46,6 +47,8 @@ interface Job {
   seconds: number;
   describe: string;
   started: number;
+  /** The file the video is written to, or null while there is none or the video is kept in memory. */
+  output: Claim | null;
   url: string | null;
   name: string;
   row: HTMLLIElement;
@@ -137,6 +140,7 @@ function add(files: Iterable<File>): void {
       seconds: 0,
       describe: '',
       started: 0,
+      output: null,
       url: null,
       name: '',
       row,
@@ -231,14 +235,21 @@ function refreshDirtyActions(): void {
   }
 }
 
-function reencode(job: Job): void {
-  const wasRunning = running === job;
-  job.worker?.terminate();
-  job.worker = null;
+/** Lets go of the job's video: its object URL and the file it was written to. */
+function dropOutput(job: Job): void {
   if (job.url) {
     URL.revokeObjectURL(job.url);
     job.url = null;
   }
+  job.output?.release();
+  job.output = null;
+}
+
+function reencode(job: Job): void {
+  const wasRunning = running === job;
+  job.worker?.terminate();
+  job.worker = null;
+  dropOutput(job);
   job.row.classList.remove('done', 'failed');
   job.extra.replaceChildren();
   job.bar.hidden = true;
@@ -262,7 +273,7 @@ function reencode(job: Job): void {
 function remove(job: Job): void {
   job.worker?.terminate();
   job.worker = null;
-  if (job.url) URL.revokeObjectURL(job.url);
+  dropOutput(job);
   job.row.remove();
   jobs.splice(jobs.indexOf(job), 1);
   results.hidden = jobs.length === 0;
@@ -306,16 +317,25 @@ function start(job: Job): void {
       fail(job, `The converter stopped unexpectedly (${event.message || 'unknown error'}).`, '');
     }
   };
-  const request: JobRequest = {
-    file: job.file,
-    crf: cfg.crf,
-    bitrate: cfg.bitrate,
-    maxBytes: cfg.maxBytes,
-    preset: DEFAULT_PRESET,
-    threads,
-    cores,
-  };
-  worker.postMessage(request);
+  void claim().then((output) => {
+    // The job may have been removed or restarted while the name was being claimed.
+    if (job.worker !== worker) {
+      output?.release();
+      return;
+    }
+    job.output = output;
+    const request: JobRequest = {
+      file: job.file,
+      crf: cfg.crf,
+      bitrate: cfg.bitrate,
+      maxBytes: cfg.maxBytes,
+      preset: DEFAULT_PRESET,
+      threads,
+      cores,
+      output: output?.name ?? null,
+    };
+    worker.postMessage(request);
+  });
 }
 
 function handle(job: Job, message: JobMessage): void {
@@ -425,6 +445,7 @@ function fail(job: Job, message: string, log: string): void {
   }
   renderActions(job);
   settle(job);
+  dropOutput(job);
 }
 
 function refreshSaveAll(): void {
@@ -482,6 +503,9 @@ crfSelect.addEventListener('change', onSettingsChange);
 bitrateSelect.addEventListener('change', onSettingsChange);
 limitSelect.addEventListener('change', onSettingsChange);
 onSettingsChange();
+
+// Videos written by tabs that have since closed.
+void sweep();
 
 window.addEventListener('beforeunload', (event) => {
   if (running) event.preventDefault();

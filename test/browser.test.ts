@@ -159,6 +159,30 @@ function undatedCopy(file: string, seconds: number): string {
   return to;
 }
 
+/** Sizes of the files in the page's origin-private folder for converted videos. */
+function outputFiles(page: Page): Promise<number[]> {
+  return page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory();
+    const dir = await root.getDirectoryHandle('visor-dvr-decoder', { create: true });
+    const sizes: number[] = [];
+    for await (const handle of dir.values()) {
+      if (handle.kind !== 'file') continue;
+      // A file the page is deleting can vanish between being listed and being read.
+      const file = await (handle as FileSystemFileHandle).getFile().catch(() => null);
+      if (file) sizes.push(file.size);
+    }
+    return sizes;
+  });
+}
+
+/** Waits until the page's folder for converted videos holds `count` files (a stopped worker's closes a moment later). */
+async function outputsLeft(page: Page, count: number): Promise<void> {
+  for (let tries = 0; (await outputFiles(page)).length !== count; tries++) {
+    assert.ok(tries < 50, `files left: ${await outputFiles(page)}`);
+    await new Promise((wait) => setTimeout(wait, 100));
+  }
+}
+
 function referenceLossless(file: string): string {
   const out = path.join(tmp, `reference-${Math.random().toString(36).slice(2)}.mp4`);
   const run = spawnSync('python3', ['-I', script, file, out, '--mode', 'deint', '--crf', '0'], { encoding: 'utf8' });
@@ -232,6 +256,24 @@ if (samples.length) {
     assert.doesNotMatch(loose.status[0]!, /to fit/);
   });
 
+  test('the video is written to a file in browser storage, which Remove deletes and a later visit sweeps up', async () => {
+    const { saved, page } = await convert([file], { crf: 28 });
+    assert.deepEqual(await outputFiles(page), [fs.statSync(saved[0]!).size]);
+    await page.getByRole('button', { name: 'Remove' }).click();
+    await outputsLeft(page, 0);
+
+    // A file no open tab has claimed, as a tab closed mid-conversion leaves behind.
+    await page.evaluate(async () => {
+      const root = await navigator.storage.getDirectory();
+      const dir = await root.getDirectoryHandle('visor-dvr-decoder', { create: true });
+      await dir.getFileHandle('left-over.mp4', { create: true });
+    });
+    assert.deepEqual(await outputFiles(page), [0]);
+    await page.reload();
+    await outputsLeft(page, 0);
+    await page.close();
+  });
+
   test('a custom bitrate disables the Quality dropdown', async () => {
     const { saved, status, page } = await convert([file], { bitrate: 2 });
     assert.equal(await page.locator('#crf').isDisabled(), true);
@@ -279,6 +321,7 @@ if (samples.length) {
     await page.waitForFunction(() => document.querySelectorAll('.job.done').length === 1, undefined, { timeout: 60_000 });
     assert.equal(await cancelReencode.count(), 0);
     assert.equal(await reencode.count(), 0);
+    await outputsLeft(page, 1);
     await page.close();
   });
 

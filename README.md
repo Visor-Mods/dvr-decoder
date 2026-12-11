@@ -69,6 +69,8 @@ Each recording runs in its own Web Worker with two `ffmpeg.wasm` instances:
 
 Because `ffmpeg.wasm` 0.12.10 hits `"memory access out of bounds"` on its 165th invocation in a single instance, the worker spins up a fresh decoder instance every 64 batches from the already-compiled WebAssembly module.
 
+The recording is read from disk a few megabytes at a time, and the encoder writes the converted video straight to a file in the browser's [origin-private file system](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system), so neither has to fit in memory: long recordings (1 GB and up, whose videos can pass 2 GB at High quality) need only enough free disk space for the converted video. Saving hands that file to the browser's download. The file is deleted when you remove the recording from the list, or on your next visit if the tab was closed. Private windows allow much less storage (about 2 GB in Chromium). Browsers without this file system, and pages not served over HTTPS or from localhost, keep the video in memory, where Chrome can't hold more than 2 GB.
+
 ## Python CLI
 
 ```bash

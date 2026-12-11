@@ -8,6 +8,8 @@ interface FileSystem {
   readFile(path: string): Uint8Array;
   unlink(path: string): void;
   lookupPath(path: string): { node: { contents?: unknown; usedBytes?: number } };
+  /** What a device throws to make the system call fail with this errno. */
+  ErrnoError: new (errno: number) => Error;
 }
 
 export interface Core {
@@ -98,6 +100,50 @@ export function writeDevice(core: Core, path: string, write: (from: Uint8Array) 
     write: (_stream: unknown, heap: Int8Array, offset: number, length: number) => {
       write(new Uint8Array(heap.buffer, heap.byteOffset + offset, length));
       return length;
+    },
+  });
+  core.FS.mkdev(path, device);
+}
+
+/** Bytes on disk that ffmpeg can seek in, read and overwrite. */
+export interface DiskFile {
+  /** Reads into `into` from byte `at`, returning how many bytes there were. */
+  read(into: Uint8Array, at: number): number;
+  /** Writes `from` at byte `at`, returning how many bytes were written. */
+  write(from: Uint8Array, at: number): number;
+  size(): number;
+}
+
+// Emscripten's numbers for the errors a disk device reports.
+const EIO = 29;
+const EINVAL = 28;
+const SEEK_CUR = 1;
+const SEEK_END = 2;
+
+/**
+ * Creates a seekable virtual file at `path` whose bytes live in `file` instead of the core's memory, so ffmpeg can
+ * write an MP4 larger than memory. A read or write that throws fails in ffmpeg as an I/O error, and `failed` gets
+ * what was thrown.
+ */
+export function diskDevice(core: Core, path: string, file: DiskFile, failed: (error: unknown) => void): void {
+  const device = nextDevice(core);
+  const io = (run: () => number): number => {
+    try {
+      return run();
+    } catch (error) {
+      failed(error);
+      throw new core.FS.ErrnoError(EIO);
+    }
+  };
+  core.FS.registerDevice(device, {
+    read: (_stream: unknown, heap: Int8Array, offset: number, length: number, position: number) =>
+      io(() => file.read(new Uint8Array(heap.buffer, heap.byteOffset + offset, length), position)),
+    write: (_stream: unknown, heap: Int8Array, offset: number, length: number, position: number) =>
+      io(() => file.write(new Uint8Array(heap.buffer, heap.byteOffset + offset, length), position)),
+    llseek: (stream: { position: number }, offset: number, whence: number) => {
+      const from = whence === SEEK_CUR ? stream.position : whence === SEEK_END ? io(() => file.size()) : 0;
+      if (from + offset < 0) throw new core.FS.ErrnoError(EINVAL);
+      return from + offset;
     },
   });
   core.FS.mkdev(path, device);
