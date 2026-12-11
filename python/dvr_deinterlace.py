@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Make a full-height video from an analog DVR recording. Host tool; nothing here talks to a device.
 
-  python3 dvr_deinterlace.py IN.MP4 OUT.mp4 [--mode deint|mcdeint|interlaced|weave] [--codec h264|hevc] [--crf N]
+  python3 dvr_deinterlace.py IN.MP4 OUT.mp4 [--mode deint|mcdeint|interlaced|weave] [--codec h264|hevc] [--crf N] [--noprogress]
   python3 dvr_deinterlace.py IN.MP4 --marks      list what the file says about its pictures, convert nothing
   python3 dvr_deinterlace.py --selftest
 
@@ -38,6 +38,7 @@ import os
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime
 
 UUID = bytes.fromhex("a896e984e1f1d6e59b9c78c1a76d69af")
@@ -425,6 +426,37 @@ def colour_flags(info):
     return flags
 
 
+@contextmanager
+def progress_bar(total, stream):
+    """Report completed field periods. Only a successful exit gets a full bar."""
+    if stream is None:
+        yield lambda done: None
+        return
+
+    block = "\u2588"
+    try:
+        block.encode(stream.encoding or "ascii")
+    except UnicodeEncodeError:
+        block = "#"
+    last_progress = -1
+
+    def show(done):
+        nonlocal last_progress
+        # Round down so even the penultimate field stays below 100.0%.
+        tenths = done * 1000 // total
+        if tenths == last_progress:
+            return
+        last_progress = tenths
+        filled = tenths * 40 // 1000
+        print(f"Progress: [{block * filled:40}] {tenths / 10:.1f}%", end="\r", file=stream, flush=True)
+
+    try:
+        yield show
+        show(total)
+    finally:
+        print(file=stream)
+
+
 def convert(args):
     info, pts = probe(args.input)
     if info["codec_name"] != "hevc":
@@ -531,37 +563,41 @@ def convert(args):
             return fields.shift(picture, parity)
         return picture
 
-    for index, parity, make in slots:
-        cur = field_of(index, parity, make)
-        if args.mode == "weave":
-            other = held if held is not None else fields.shift(cur, parity ^ 1)
-            frame = fields.weave(cur, other) if parity == UPPER else fields.weave(other, cur)
-            enc.stdin.write(frame)
-            held = cur
-            written += 1
-        elif held is None:
-            held = (cur, parity)
-        else:
+    progress = sys.stderr if not args.noprogress and sys.stderr.isatty() else None
+    with progress_bar(len(slots), progress) as show_progress:
+        for slot_index, (index, parity, make) in enumerate(slots):
+            show_progress(slot_index)
+            cur = field_of(index, parity, make)
+            if args.mode == "weave":
+                other = held if held is not None else fields.shift(cur, parity ^ 1)
+                frame = fields.weave(cur, other) if parity == UPPER else fields.weave(other, cur)
+                enc.stdin.write(frame)
+                held = cur
+                written += 1
+            elif held is None:
+                held = (cur, parity)
+            else:
+                first, first_parity = held
+                frame = fields.weave(first, cur) if first_parity == UPPER else fields.weave(cur, first)
+                enc.stdin.write(frame)
+                held = None
+                written += 1
+
+        if args.mode != "weave" and held is not None:
+            # Odd number of periods: pair the final field with a shifted copy of itself.
             first, first_parity = held
-            frame = fields.weave(first, cur) if first_parity == UPPER else fields.weave(cur, first)
+            partner = fields.shift(first, first_parity ^ 1)
+            frame = fields.weave(first, partner) if first_parity == UPPER else fields.weave(partner, first)
             enc.stdin.write(frame)
-            held = None
             written += 1
 
-    if args.mode != "weave" and held is not None:
-        # Odd number of periods: pair the final field with a shifted copy of itself.
-        first, first_parity = held
-        partner = fields.shift(first, first_parity ^ 1)
-        frame = fields.weave(first, partner) if first_parity == UPPER else fields.weave(partner, first)
-        enc.stdin.write(frame)
-        written += 1
+        enc.stdin.close()
+        dec.stdout.close()
+        rc = enc.wait()
+        dec.wait()
+        if rc:
+            sys.exit(f"ffmpeg failed writing {args.output} (exit {rc})")
 
-    enc.stdin.close()
-    dec.stdout.close()
-    rc = enc.wait()
-    dec.wait()
-    if rc:
-        sys.exit(f"ffmpeg failed writing {args.output} (exit {rc})")
     if made:
         try:
             os.utime(args.output, (made, made))
@@ -572,6 +608,8 @@ def convert(args):
 
 
 def selftest():
+    import io
+
     checks = 0
 
     def field_mark(n, lines, epoch=1):
@@ -700,6 +738,28 @@ def selftest():
     check(bytes(frame[32:]) == bytes([100] * 4 + [110] * 4 + [120] * 4 + [120] * 4))
     check(spans_of([0, 1001, 2002, 5005, 6006]) == ([1, 1, 3, 1, 1], 1001))
 
+    # Adjacent fields can show the same percentage. Only successful encoding gets 100%.
+    log = io.StringIO()
+    with progress_bar(2121, log) as show:
+        show(0)
+        show(1)
+        show(2120)
+        pending = log.getvalue()
+        check(pending.count(" 0.0%") == 1 and "99.9%" in pending and "100.0%" not in pending)
+    check(log.getvalue().count("100.0%") == 1 and log.getvalue().endswith("\n"))
+
+    raw = io.BytesIO()
+    with io.TextIOWrapper(raw, encoding="ascii") as ascii_log:
+        try:
+            with progress_bar(2, ascii_log) as show:
+                show(1)
+                raise SystemExit(1)
+        except SystemExit:
+            pass
+        ascii_log.flush()
+        failed = raw.getvalue()
+        check(b"#" in failed and b"100.0%" not in failed and failed.endswith(b"\n"))
+
     # The date of a recording: its header's, else the file's; a clock that was never set gives none.
     check(recorded_at({"tags": {"creation_time": "2026-12-09T14:09:55.000000Z"}}, __file__) == 1796825395)
     check(recorded_at({"tags": {"creation_time": "1970-01-01T00:00:00.000000Z"}}, __file__) == os.path.getmtime(__file__))
@@ -720,6 +780,7 @@ def main():
     ap.add_argument("--codec", choices=("h264", "hevc"), default="h264")
     ap.add_argument("--crf", type=int, default=16)
     ap.add_argument("--marks", action="store_true", help="only report what the file says about its pictures")
+    ap.add_argument("--noprogress", action="store_true", help="do not show the conversion progress bar")
     args = ap.parse_args()
     if not args.marks and not args.output:
         ap.error("OUT.mp4 is missing")
