@@ -12,6 +12,7 @@ import { describe, type Plan, planSlots, type Slot, spansOf } from '../src/core/
 import type { Recording } from '../src/core/recording.ts';
 
 const f = (field: number, lines: Lines, epoch = 1): Mark => ({ lines, kind: FIELD, field, epoch });
+const fieldMarks = (parities: string) => [...parities].map((c, k) => f(k, Number(c) as Lines));
 const m = (lines: Lines, kind: Kind, field: number, epoch: number): Mark => ({ lines, kind, field, epoch });
 const ones = (n: number) => new Array<number>(n).fill(1);
 const alternating = (slots: Slot[]) => slots.every((s, i) => i === 0 || s.parity !== slots[i - 1]!.parity);
@@ -63,6 +64,37 @@ test('a decoder restart with the same parity again gets one period put in', () =
   const plan = planSlots([f(1, 0), f(2, 1, 1), f(0, 1, 2), f(1, 0, 2)], ones(4));
   assert.ok(alternating(plan.slots));
   assert.equal(plan.counts.insert, 1);
+});
+
+test('a lasting parity flip without a cut gets one extra period once the fields settle', () => {
+  const marks = fieldMarks('01010110001010101');
+  const flip = planSlots(marks, ones(marks.length));
+  assert.ok(alternating(flip.slots));
+  assert.deepEqual([flip.counts.insert, flip.counts.shift], [1, 2]);
+  assert.deepEqual(flip.slots[9], { picture: 9, parity: LOWER, make: 'insert' });
+
+  const lone = planSlots(fieldMarks('01010001010101'), ones(14));
+  assert.ok(alternating(lone.slots));
+  assert.deepEqual([lone.counts.insert, lone.counts.shift], [0, 1]);
+});
+
+test('a flip needs four more alternating fields to confirm it', () => {
+  const short = planSlots(fieldMarks('011010'), ones(6));
+  assert.deepEqual([short.counts.insert, short.counts.shift], [0, 4]);
+  const confirmed = planSlots(fieldMarks('0110101'), ones(7));
+  assert.deepEqual([confirmed.counts.insert, confirmed.counts.shift], [1, 0]);
+});
+
+test('a held picture anywhere in the five fields can restore parity without an insert', () => {
+  const marks = fieldMarks('01101010');
+  for (let held = 2; held <= 6; held++) {
+    const spans = ones(marks.length);
+    spans[held] = 2;
+    const plan = planSlots(marks, spans);
+    assert.ok(alternating(plan.slots));
+    assert.deepEqual([plan.slots.length, plan.counts.insert, plan.counts.held], [9, 0, 1]);
+    assert.equal(plan.slots[held + 1]!.make, 'as-is');
+  }
 });
 
 test('field numbers the decoder calls unknown count as a cut', () => {

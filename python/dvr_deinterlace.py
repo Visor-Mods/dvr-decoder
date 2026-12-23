@@ -15,10 +15,9 @@ that ignores the shape the file declares (the goggles' own does). This puts the 
   weave       one picture per field: that field and the one before it, not deinterlaced    (59.94 / 50 per second)
 
 Which lines a picture holds, and whether it is a new field, a repeated picture or a black one, is read from
-the mark the recorder writes with every picture (plugins/analog-video/src/dvr/g3_dvr_fieldmark.h). The output
-keeps the recording's timeline: one field period per picture, a held sample as many as it lasts. Where the
-recording cut time out and the fields no longer alternate, one field is put in (made from its neighbour) so
-the two parities stay in step.
+the mark the recorder writes with every picture (plugins/analog-video/src/dvr/g3_dvr_fieldmark.h). Each
+picture takes one field period, or as many as it lasts for a held sample. When a cut or a lasting parity
+flip puts two fields of the same parity together, a shifted copy fills the extra period between them.
 
 A recording may begin with a notice: one second of a card of text that says the file needs this processing
 (plugins/analog-video/src/dvr/g3_dvr_notice.h). Its pictures are marked as the notice and are left out, so the
@@ -153,6 +152,20 @@ def is_field_jump(prev, cur):
     return not is_consecutive_field(prev, cur)
 
 
+def parity_settled(marks, spans, i):
+    """Confirm the new parity with four more fields. A held picture can restore parity on its own."""
+    end = i + 4
+    if end >= len(marks):
+        return False
+    expected = marks[i].lines
+    for j in range(i, end + 1):
+        mark = marks[j]
+        if spans[j] != 1 or mark is None or mark.kind != FIELD or mark.lines != expected:
+            return False
+        expected ^= 1
+    return True
+
+
 def plan_slots(marks, spans, first_guess=None):
     """What goes into each field period of the output.
 
@@ -197,7 +210,8 @@ def plan_slots(marks, spans, first_guess=None):
             put(i, "as-is", mark.lines)  # shifted automatically when parity doesn't match
         else:
             parity_collision = want is not None and mark.lines in (UPPER, LOWER) and mark.lines != want
-            if is_field_jump(last, mark) and parity_collision:
+            # A lasting flip can blur every subsequent field even when the counter keeps counting.
+            if parity_collision and (is_field_jump(last, mark) or parity_settled(marks, spans, i)):
                 slots.append((i, want, "insert"))
                 counts["insert"] += 1
                 want ^= 1
@@ -394,7 +408,7 @@ def describe(marks, spans, counts, order):
         f"{lines[NOLINES]} without field lines), {kinds[REPEAT]} repeats, {kinds[BLACK]} black, {kinds[NOTICE]} of the notice; "
         f"{jumps} places where the field numbers do not count on; {held} held field periods\n"
         f"output: {first_field} field first, {counts['as-is']} periods as recorded, "
-        f"{counts['shift']} moved half a line, {counts['insert']} put in at a cut, {counts['black']} black, "
+        f"{counts['shift']} moved half a line, {counts['insert']} inserted, {counts['black']} black, "
         f"{counts['notice']} notice pictures left out"
     )
 
@@ -615,6 +629,9 @@ def selftest():
     def field_mark(n, lines, epoch=1):
         return Mark(lines, FIELD, n, epoch)
 
+    def field_marks(parities):
+        return [field_mark(k, int(c)) for k, c in enumerate(parities)]
+
     def check(cond):
         nonlocal checks
         assert cond
@@ -662,6 +679,31 @@ def selftest():
     marks = [field_mark(1, 0), field_mark(2, 1), field_mark(5, 0), field_mark(6, 1)]
     order, slots, c = plan_slots(marks, [1] * 4)
     check(alternating(slots) and len(slots) == 4 and c["insert"] == 0 and c["shift"] == 0)
+
+    # Parity flips for good while the field numbers count on: one insert, then as recorded again.
+    marks = field_marks("01010110001010101")
+    order, slots, c = plan_slots(marks, [1] * len(marks))
+    check(alternating(slots) and c["insert"] == 1 and c["shift"] == 2)
+    check(slots[9] == (9, LOWER, "insert"))
+
+    # A lone wrong parity is only shifted.
+    order, slots, c = plan_slots(field_marks("01010001010101"), [1] * 14)
+    check(alternating(slots) and c["insert"] == 0 and c["shift"] == 1)
+
+    # A flip needs four more alternating fields to confirm it.
+    order, slots, c = plan_slots(field_marks("011010"), [1] * 6)
+    check(c["insert"] == 0 and c["shift"] == 4)
+    order, slots, c = plan_slots(field_marks("0110101"), [1] * 7)
+    check(c["insert"] == 1 and c["shift"] == 0)
+
+    # A held picture anywhere in the five fields can restore parity without an insert.
+    marks = field_marks("01101010")
+    for held in range(2, 7):
+        spans = [1] * len(marks)
+        spans[held] = 2
+        order, slots, c = plan_slots(marks, spans)
+        check(alternating(slots) and len(slots) == 9 and c["insert"] == 0 and c["held"] == 1)
+        check(slots[held + 1][2] == "as-is")
 
     # Decoder restart with the same parity again.
     marks = [field_mark(1, 0), field_mark(2, 1, 1), field_mark(0, 1, 2), field_mark(1, 0, 2)]
