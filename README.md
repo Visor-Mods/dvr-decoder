@@ -40,7 +40,7 @@ The web app outputs progressive deinterlaced H.264 MP4 video (`bwdif` + `libx264
 
 | Setting | Options |
 |---|---|
-| Quality | **High** (CRF 16, default), **Balanced** (CRF 20), **Medium** (CRF 24), **Small** (CRF 28), or **Lossless** (CRF 0) |
+| Quality | **Lossless** (CRF 0), **High** (CRF 16, default), **Balanced** (CRF 20), **Medium** (CRF 24), or **Small** (CRF 28) |
 | Bitrate | **Automatic** (default, uses Quality) or a target bitrate from **1 Mbps** to **20 Mbps** |
 | Max file size | **No limit** (default) or an upload-friendly cap (**10 MB** to **500 MB**) |
 
